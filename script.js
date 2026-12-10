@@ -1,8 +1,8 @@
 void function() {
 
 const XMLHttpRequest_open = XMLHttpRequest.prototype.open
-XMLHttpRequest.prototype.open = function(method, url) {
-  if (!config.enabled) return XMLHttpRequest_open.apply(this, [method, url])
+XMLHttpRequest.prototype.open = function(method, url, ...options) {
+  if (!config.enabled || isXweb || typeof url != 'string') return XMLHttpRequest_open.apply(this, [method, url, ...options])
 
   if (url.includes('/TweetDetail?')) {
     rememberTweetDetailRequest(url)
@@ -60,13 +60,13 @@ XMLHttpRequest.prototype.open = function(method, url) {
     }
   }
 
-  return XMLHttpRequest_open.apply(this, [method, url])
+  return XMLHttpRequest_open.apply(this, [method, url, ...options])
 }
 
 const XMLHttpRequest_send = XMLHttpRequest.prototype.send
 XMLHttpRequest.prototype.send = function(body) {
   if (
-    !config.enabled || typeof body != 'string' || !body ||
+    !config.enabled || isXweb || typeof body != 'string' || !body ||
     // @ts-expect-error
     this._method != 'POST' || !this._url
   ) return XMLHttpRequest_send.apply(this, [body])
@@ -2896,6 +2896,7 @@ function getThemeColorFromState() {
  * Gets cached tweet info from React state.
  */
 function getTweetInfo(tweetId) {
+  if (isXweb) return getXwebTweetInfo(tweetId)
   let tweetEntities = getStateEntities()?.tweets?.entities
   if (tweetEntities) {
     let tweetInfo = tweetEntities[tweetId]
@@ -4343,6 +4344,11 @@ function interceptMediaButton() {
 
 //#region Inline replies
 const INLINE_REPLIES_PAGE_SIZE = 5
+let isXweb = false
+const XWEB_QUOTE = '[data-slot="embedded-tweet-frame"]'
+const XWEB_PHOTO = 'a[data-engagement-action="media"][href*="/photo/"]'
+const XWEB_VIDEO = 'video, [data-slot="video-player"], a[href*="/video/"], button:has([data-icon^="icon-play"])'
+const XWEB_TWEET = ':is([data-href], [data-navigation-stop][tabindex="-1"]):has(> article):not([data-slot="embedded-tweet-frame"], [data-slot="embedded-tweet-frame"] *)'
 
 /** Clicks on these parts of a timeline tweet keep their default behaviour */
 const INLINE_REPLIES_IGNORE_CLICK_SELECTOR = [
@@ -4363,6 +4369,222 @@ const INLINE_REPLIES_IGNORE_CLICK_SELECTOR = [
 ].join(', ')
 
 /** Tweet language codes which aren't a language */
+// Only the site's public operation metadata is persisted in code. The current
+// session headers and provided variables come from the browser's own requests.
+const XWEB_OPERATIONS = {
+  TweetDetail: ['TweetDetail', 'bmLJ_bp6w_iL6q6lKtq4Vw'],
+  FavoriteTweet: ['FavoriteTweet', 'gWHQmsY1Atd_XuOoMR2v5A'],
+  UnfavoriteTweet: ['likeButtonControlUnfavoriteMutation', 'jd_5MSDRzKH4MJ3c4BmrqQ'],
+  SearchTimeline: ['SearchByRawQuery', 'RGM_vo24TqXGTllSakd5IA'],
+}
+const xwebRequestProfiles = new Map()
+const xwebProvidedVariables = {}
+let xwebRequestHeaders
+let xwebFetch
+let xwebRouter
+
+function readXwebVariables(variables) {
+  for (let [key, value] of Object.entries(variables || {})) {
+    if (key.startsWith('__relay_internal__pv__')) xwebProvidedVariables[key] = value
+  }
+}
+
+/** @param {RequestInfo | URL} input @param {RequestInit} [init] */
+function rememberXwebRequest(input, init) {
+  try {
+    let request = typeof Request != 'undefined' && input instanceof Request ? input : null
+    let url = new URL(request?.url || String(input), location.origin)
+    if (url.origin != 'https://api.x.com') return
+    let match = url.pathname.match(/^\/graphql\/[^/]+\/([^/]+)$/)
+    if (!match) return
+    let [, operation] = match
+    let headers = new Headers(init?.headers ?? request?.headers)
+    if (headers.has('x-csrf-token') || headers.has('authorization')) xwebRequestHeaders = headers
+    let method = String(init?.method || request?.method || 'GET').toUpperCase()
+    let variables = JSON.parse(url.searchParams.get('variables') || 'null')
+    let body = typeof init?.body == 'string' ? JSON.parse(init.body) : null
+    readXwebVariables(variables || body?.variables)
+    let key = Object.keys(XWEB_OPERATIONS).find(key => XWEB_OPERATIONS[key][0] == operation) ||
+      (/^(?:SearchByRawQuery|SearchTimeline(?:Pagination)?(?:Query)?)$/i.test(operation) ? 'SearchTimeline' : null)
+    if (key) {
+      xwebRequestProfiles.set(key, {url, method, variables: variables || body?.variables, body})
+    }
+  } catch (e) {
+    // Observing a request must never change its behavior.
+    warn('could not read X request metadata', e)
+  }
+}
+
+function installXwebRequestObserver() {
+  xwebFetch = window.fetch
+  window.fetch = function(input, init) {
+    if (config.enabled) rememberXwebRequest(input, init)
+    return xwebFetch.call(this, input, init)
+  }
+}
+
+function findXwebRouter() {
+  if (xwebRouter) return xwebRouter
+  let visited = new Set()
+  for (let element of [document.querySelector('main'), document.querySelector('article'), document]) {
+    if (!element) continue
+    for (let key of Object.keys(element).filter(key => /^__react(?:Fiber|Container)\$/.test(key))) {
+      let fiber = element[key]
+      while (fiber?.return) fiber = fiber.return
+      let stack = [fiber?.stateNode?.current]
+      while (stack.length) {
+        let node = stack.pop()
+        if (!node || visited.has(node)) continue
+        visited.add(node)
+        for (let router of [node.memoizedProps?.router, node.memoizedProps?.value]) {
+          if (typeof router?.navigate == 'function' && router.options?.context?.relayEnvironment) {
+            xwebRouter = router
+            return router
+          }
+        }
+        stack.push(node.sibling, node.child)
+      }
+    }
+  }
+  return null
+}
+
+function getXwebTweetInfo(tweetId) {
+  let source = findXwebRouter()?.options.context.relayEnvironment.getStore().getSource()
+  let tweet = source?.get(btoa(`Tweet:${tweetId}`))
+  let read = value => value?.__ref ? source.get(value.__ref) : value
+  if (tweet) {
+    let quoted = read(tweet.quoted_tweet_results)
+    return {...read(tweet.legacy), ...read(tweet.counts),
+      quoted_status_id_str: quoted?.rest_id || read(quoted?.result)?.rest_id || read(read(quoted?.result)?.tweet)?.rest_id,
+    }
+  }
+  let cached = inlineReplyTweets.get(tweetId)
+  return cached && {reply_count: cached.replyCount, quote_count: cached.quoteCount, quoted_status_id_str: cached.quotedId}
+}
+
+/** @param {keyof typeof XWEB_OPERATIONS} operation @param {Record<string, unknown>} variables
+ * @param {AbortSignal} [signal] @param {'GET'|'POST'} [method] */
+async function xwebGraphql(operation, variables, signal, method = 'GET') {
+  let profile = xwebRequestProfiles.get(operation)
+  let [name, id] = XWEB_OPERATIONS[operation]
+  if (!profile && !id) throw new Error(`The ${name} operation is unavailable on this page`)
+  let url = new URL(profile?.url || `https://api.x.com/graphql/${id}/${name}`)
+  let network = findXwebRouter()?.options.context.relayEnvironment.getNetwork()
+  if (network) {
+    signal?.throwIfAborted()
+    let [, , operationId, operationName] = url.pathname.split('/')
+    const params = {
+      id: operationId, name: operationName, operationKind: method == 'GET' ? 'query' : 'mutation',
+      metadata: {}, text: null,
+    }
+    return new Promise((resolve, reject) => {
+      let subscription
+      const onAbort = () => {
+        subscription?.unsubscribe()
+        reject(signal.reason)
+      }
+      signal?.addEventListener('abort', onAbort, {once: true})
+      let result
+      subscription = network.execute(params, variables, {force: true}, null).subscribe({
+        next(value) { result = Array.isArray(value) ? value[0] : value },
+        error(error) {
+          signal?.removeEventListener('abort', onAbort)
+          let status = /\bHTTP \d{3}\b/.exec(error?.message)?.[0]
+          reject(status ? new Error(status) : error)
+        },
+        complete() {
+          signal?.removeEventListener('abort', onAbort)
+          if (result?.data) resolve(result)
+          else reject(new Error(result?.errors?.[0]?.message || 'Empty X response'))
+        },
+      })
+    })
+  }
+  let headers = new Headers(xwebRequestHeaders || getApiHeaders())
+  // A transaction ID belongs to one native request, not to subsequent calls.
+  headers.delete('x-client-transaction-id')
+  if (method == 'GET') {
+    url.searchParams.set('variables', JSON.stringify(variables))
+  }
+  let response = await (xwebFetch || fetch)(url, {
+    method, credentials: 'include', headers, signal,
+    ...(method == 'POST' && {body: JSON.stringify({...profile?.body, variables})}),
+  })
+  let body = await response.json().catch(() => null)
+  if (!response.ok || !body || body.errors?.length && !body.data) {
+    throw new Error(body?.errors?.[0]?.message || `HTTP ${response.status}`)
+  }
+  return body
+}
+
+async function findXwebSearchOperation(rawQuery, signal) {
+  if (xwebRequestProfiles.has('SearchTimeline')) return
+  let router = findXwebRouter()
+  if (typeof router?.preloadRoute == 'function') {
+    // Load the public search route in the background without moving the user.
+    await router.preloadRoute({to: '/search', search: {q: rawQuery, src: 'typed_query', f: 'live'}})
+      .catch(() => {})
+    signal?.throwIfAborted()
+  }
+  if (xwebRequestProfiles.has('SearchTimeline')) return
+
+  // Some client builds load the query module before making the first request.
+  let assets = [...new Set(performance.getEntriesByType('resource').map(entry => entry.name))]
+    .filter(url => /^https:\/\/abs\.twimg\.com\/x-web\/.*\.js$/.test(url))
+    .reverse()
+  for (let index = 0; index < assets.length; index += 8) {
+    signal?.throwIfAborted()
+    let results = await Promise.all(assets.slice(index, index + 8).map(async url => {
+      try {
+        let response = await fetch(url, {signal, cache: 'force-cache', credentials: 'omit'})
+        if (!response.ok) return null
+        let text = await response.text()
+        return text.match(/params:\{id:[`"']([\w-]+)[`"'],metadata:\{[^}]*\},name:[`"'](SearchByRawQuery|SearchTimeline(?:Pagination)?(?:Query)?)[`"'],operationKind:[`"']query/i)
+      } catch {
+        return null
+      }
+    }))
+    let match = results.find(Boolean)
+    if (match) {
+      xwebRequestProfiles.set('SearchTimeline', {url: new URL(`https://api.x.com/graphql/${match[1]}/${match[2]}`)})
+      return
+    }
+  }
+}
+
+const XWEB_TWEET_FEATURES = {
+  __relay_internal__pv__xclientsfeaturesappviewerisloggedinrelayprovider: true,
+  __relay_internal__pv__replydownvoteenabledrelayprovider: false,
+  __relay_internal__pv__xclientsfeaturestweetcomponentspostctapostctafetchenabledrelayprovider: false,
+  __relay_internal__pv__xclientsfeaturestweetcomponentsgrokanalyzepostrelayprovider: false,
+  __relay_internal__pv__xclientsfeaturestranslationgroktranslatedpostenabledrelayprovider: false,
+  __relay_internal__pv__xclientsfeaturestranslationnoteautotranslationenabledrelayprovider: false,
+  __relay_internal__pv__xclientsfeaturestweetliveeventpostcontextliveeventpostcontextenabledrelayprovider: false,
+  __relay_internal__pv__xclientsfeaturestweetsportspostcontextenabledrelayprovider: false,
+  __relay_internal__pv__timelineuserbioautotranslationrelayprovider: false,
+}
+
+function getXwebQueryFeatures() {
+  let features = {}
+  for (let [key, fallback] of Object.entries(XWEB_TWEET_FEATURES)) {
+    features[key] = xwebProvidedVariables[key] ?? fallback
+  }
+  return features
+}
+
+function getXwebDetailVariables(id, cursor) {
+  let template = xwebRequestProfiles.get('TweetDetail')?.variables || {}
+  return {
+    ...getXwebQueryFeatures(), ...template,
+    focalTweetId: id,
+    withFocalTweet: true,
+    rankingMode: {liked: 'Likes', recent: 'Recency'}[config.sortReplies] || 'Relevance',
+    cursor: cursor || null,
+    referrer: cursor ? 'tweet' : null,
+  }
+}
+
 const NON_LANGUAGE_CODES = new Set(['art', 'qam', 'qct', 'qht', 'qme', 'qst', 'und', 'zxx'])
 
 /**
@@ -4453,6 +4675,19 @@ function createEl(tag, props = {}, ...children) {
  * @returns {?{id: string, path: string}}
  */
 function getTweetPermalink($tweet) {
+  if (isXweb) {
+    let path = $tweet.getAttribute('data-href')
+    let match = path?.match(URL_TWEET_BASE_RE)
+    if (!match && $tweet.matches('[data-navigation-stop][tabindex="-1"]')) {
+      for (let $link of $tweet.querySelectorAll('a[href*="/status/"]:has(time)')) {
+        if ($link.closest(XWEB_QUOTE)) continue
+        match = /** @type {HTMLAnchorElement} */ ($link).pathname.match(URL_TWEET_BASE_RE)
+        if (match) break
+      }
+      match ||= location.pathname.match(URL_TWEET_RE)
+    }
+    return match ? {id: match[2], path: `/${match[1]}/status/${match[2]}`} : null
+  }
   for (let $time of $tweet.querySelectorAll('a[href*="/status/"] > time')) {
     let $link = /** @type {HTMLAnchorElement} */ ($time.parentElement)
     if ($link.parentElement.closest('[role="link"]')) continue
@@ -4508,37 +4743,50 @@ function parseInlineReply(result, depth = 0) {
   // The tweet inside a visibility wrapper (e.g. when replies are limited) has
   // no __typename of its own
   if (result?.__typename == 'TweetWithVisibilityResults') result = {__typename: 'Tweet', ...result.tweet}
-  if (result?.__typename != 'Tweet' || !result.legacy) return null
-  let legacy = result.legacy
+  if (result?.__typename != 'Tweet' || !result.legacy && !result.details) return null
+  let legacy = result.legacy || {}
+  let details = result.details || legacy
+  let counts = result.counts || legacy
+  let perspective = result.perspective || legacy
   let user = result.core?.user_results?.result
+  user = user?.user || user
+  let parent = result.reply_to_results?.result
+  parent = parent?.tweet || parent
+  let parentUser = parent?.core?.user_results?.result
+  parentUser = parentUser?.user || parentUser
   let screenName = user?.core?.screen_name ?? user?.legacy?.screen_name
   let id = legacy.id_str || result.rest_id
   if (!screenName || !id) return null
   let note = result.note_tweet?.note_tweet_results?.result
   // A quoted post's own quote comes as nested_quoted_tweet_results
-  let quotedResult = result.quoted_status_result ?? result.nested_quoted_tweet_results
+  let quotedResult = result.quoted_status_result ?? result.nested_quoted_tweet_results ?? result.quoted_tweet_results
   let quoted = depth < 3 ? parseInlineReply(quotedResult?.result, depth + 1) : null
   return {
     id,
     path: `/${screenName}/status/${id}`,
-    inReplyToId: legacy.in_reply_to_status_id_str ?? null,
-    inReplyToScreenName: legacy.in_reply_to_screen_name ?? null,
+    inReplyToId: legacy.in_reply_to_status_id_str ?? parent?.rest_id ?? result.reply_to_results?.rest_id ?? null,
+    inReplyToScreenName: legacy.in_reply_to_screen_name ?? parentUser?.core?.screen_name ?? null,
     screenName,
     name: user?.core?.name ?? user?.legacy?.name ?? screenName,
     avatarUrl: user?.avatar?.image_url ?? user?.legacy?.profile_image_url_https ?? null,
-    createdAt: new Date(legacy.created_at),
-    lang: legacy.lang ?? null,
-    text: note?.text ?? legacy.full_text ?? '',
-    entities: note ? note.entity_set : legacy.entities,
-    displayTextRange: note ? null : legacy.display_text_range ?? null,
-    media: legacy.extended_entities?.media ?? [],
-    possiblySensitive: Boolean(legacy.possibly_sensitive),
-    likeCount: legacy.favorite_count ?? 0,
-    liked: Boolean(legacy.favorited),
-    replyCount: legacy.reply_count ?? 0,
-    quoteCount: legacy.quote_count ?? 0,
+    createdAt: new Date(legacy.created_at ?? result.created_at ?? Number(result.created_at_ms ?? details.created_at_ms)),
+    lang: details.lang ?? legacy.lang ?? null,
+    text: note?.text ?? details.full_text ?? '',
+    entities: note ? note.entity_set : details.entities ?? legacy.entities ?? {
+      urls: details.url_entities, hashtags: details.hashtag_entities,
+      user_mentions: details.user_mention_entities, symbols: details.symbol_entities,
+    },
+    displayTextRange: note ? null : details.display_text_range ?? legacy.display_text_range ?? null,
+    media: legacy.extended_entities?.media ?? result.media_entities2 ?? [],
+    possiblySensitive: Boolean(legacy.possibly_sensitive || result.media_entities2?.some(media =>
+      Object.values(media.sensitive_media_warning ?? {}).some(value => value === true))),
+    likeCount: counts.favorite_count ?? 0,
+    liked: Boolean(perspective.favorited),
+    replyCount: counts.reply_count ?? 0,
+    quoteCount: counts.quote_count ?? 0,
     quotedId: quoted?.id || legacy.quoted_status_id_str || null,
-    isTranslatable: Boolean(result.is_translatable),
+    isTranslatable: Boolean(result.is_translatable ?? (isXweb && (details.lang || legacy.lang))),
+    nativeTranslation: result.grok_translated_post_with_availability?.data,
     card: parseTweetCard(result.card),
     poll: parseTweetPoll(result.card),
     quoted,
@@ -4564,6 +4812,25 @@ async function fetchInlineReplies(tweetId, cursor, signal) {
     withBirdwatchNotes: true,
     withVoice: true,
   }
+  if (isXweb) {
+    let profile = xwebRequestProfiles.get('TweetDetail')
+    let load = () => xwebGraphql('TweetDetail', getXwebDetailVariables(tweetId, cursor), signal)
+    let body
+    try {
+      body = await load()
+    } catch (error) {
+      signal?.throwIfAborted()
+      let path = inlineReplies.get(tweetId)?.path || inlineReplyTweets.get(tweetId)?.path ||
+        (quoteReaderState?.id == tweetId ? quoteReaderState.path : null)
+      let router = path && findXwebRouter()
+      if (profile || typeof router?.preloadRoute != 'function') throw error
+      await router.preloadRoute({href: path}).catch(() => {})
+      signal?.throwIfAborted()
+      if (!xwebRequestProfiles.has('TweetDetail')) throw error
+      body = await load()
+    }
+    return parseInlineReplies(body, tweetId)
+  }
   let params = new URLSearchParams({
     variables: JSON.stringify(variables),
     features: tweetDetailRequest.features,
@@ -4576,7 +4843,13 @@ async function fetchInlineReplies(tweetId, cursor, signal) {
   })
   if (!response.ok) throw new Error(`HTTP ${response.status}`)
   let body = await response.json()
-  let instructions = body.data?.threaded_conversation_with_injections_v2?.instructions
+  return parseInlineReplies(body, tweetId)
+}
+
+function parseInlineReplies(body, tweetId) {
+  let timeline = body.data?.threaded_conversation_with_injections_v2
+  let instructions = timeline?.instructions ?? (Array.isArray(timeline?.entries)
+    ? [{type: 'TimelineAddEntries', entries: timeline.entries}] : null)
   if (!Array.isArray(instructions)) {
     throw new Error(body.errors?.[0]?.message || 'unexpected response')
   }
@@ -4585,24 +4858,30 @@ async function fetchInlineReplies(tweetId, cursor, signal) {
   let tweets = []
   let seen = new Set()
   let nextCursor = null
+  let focal = parseInlineReply(body.data?.tweet_result_by_rest_id?.result)
+  if (focal) {
+    tweets.push(focal)
+    seen.add(focal.id)
+  }
   for (let instruction of instructions) {
-    let entries = instruction.type == 'TimelineAddEntries' ? instruction.entries : (
-      instruction.type == 'TimelineReplaceEntry' ? [instruction.entry] : []
+    let type = instruction.type || instruction.__typename
+    let entries = type == 'TimelineAddEntries' ? instruction.entries : (
+      type == 'TimelineReplaceEntry' ? [instruction.entry] : []
     )
-    let items = instruction.type == 'TimelineAddToModule' ? instruction.moduleItems || [] : []
+    let items = type == 'TimelineAddToModule' ? instruction.moduleItems || instruction.module_items || [] : []
     for (let entry of entries || []) {
       let content = entry?.content
       if (!content) continue
-      let itemContent = content.itemContent || content
-      if (itemContent.cursorType == 'Bottom' || entry.entryId?.startsWith('cursor-bottom-')) {
+      let itemContent = content.itemContent || content.item_content || content
+      if ((itemContent.cursorType ?? itemContent.cursor_type) == 'Bottom' || (entry.entryId ?? entry.entry_id)?.startsWith('cursor-bottom-')) {
         nextCursor = itemContent.value ?? null
       }
       items = items.concat(content.items || [{item: {itemContent}}])
     }
     for (let item of items) {
-      let content = item.item?.itemContent || item.itemContent
-      if (!content || content.promotedMetadata) continue
-      let reply = parseInlineReply(content.tweet_results?.result)
+      let content = item.item?.itemContent || item.item?.content || item.itemContent || item.content
+      if (!content || content.promotedMetadata || content.promoted_metadata) continue
+      let reply = parseInlineReply(content.tweet_results?.result || content.tweetResults?.result)
       if (reply && !seen.has(reply.id)) {
         tweets.push(reply)
         seen.add(reply.id)
@@ -4707,6 +4986,17 @@ async function toggleInlineReplyTranslation(replyId) {
   inlineReplyTranslations.set(replyId, translation)
   updateInlineReplyCards(replyId)
   try {
+    let native = inlineReplyTweets.get(replyId)?.nativeTranslation
+    if (native?.translation) {
+      Object.assign(translation, {
+        status: 'loaded',
+        text: native.translation,
+        entities: native.entities,
+        sourceLanguage: native.localized_source_language || native.source_language,
+      })
+      updateInlineReplyCards(replyId)
+      return
+    }
     let response = await fetch(
       `/i/api/1.1/strato/column/None/tweetId=${replyId},destinationLanguage=None,translationSource=Some(X),feature=None,timeout=None,onlyCached=None/translation/service/translateTweet`,
       {
@@ -4818,10 +5108,10 @@ let pendingInlineReplyLikes = new Set()
 async function toggleInlineReplyLike(replyId) {
   let reply = inlineReplyTweets.get(replyId)
   if (!reply || pendingInlineReplyLikes.has(replyId)) return
-  let operation = reply.liked ? 'UnfavoriteTweet' : 'FavoriteTweet'
+  const operation = reply.liked ? 'UnfavoriteTweet' : 'FavoriteTweet'
   let native = getNativePreviewApi()
   let queryId = native?.operations?.[operation]
-  if (!queryId) {
+  if (!isXweb && !queryId) {
     warn(`inlineReplies: ${operation} isn't available, opening the tweet instead`)
     window.open(reply.path, '_blank')
     return
@@ -4835,6 +5125,12 @@ async function toggleInlineReplyLike(replyId) {
   update()
   pendingInlineReplyLikes.add(replyId)
   try {
+    if (isXweb) {
+      let template = xwebRequestProfiles.get(operation)?.variables
+      let response = await xwebGraphql(operation, {...template, tweetId: replyId}, undefined, 'POST')
+      if (response.errors?.length) throw new Error(response.errors[0].message)
+      return
+    }
     let path = `/i/api/graphql/${queryId}/${operation}`
     let headers = getApiHeaders()
     headers['x-client-transaction-id'] = await native.transaction(location.origin, path.replace(/^\/i\/api/, ''), 'POST')
@@ -4856,12 +5152,19 @@ async function toggleInlineReplyLike(replyId) {
 }
 
 /**
- * Opens Twitter's own reply composer in a small window, so the timeline stays
- * where it is.
+ * Opens Twitter's own reply composer over the page, as its reply button does,
+ * so the timeline stays where it is. It fetches the post itself if needed.
  * @param {string} replyId
  */
 function replyToInlineReply(replyId) {
-  window.open(`/intent/post?in_reply_to=${encodeURIComponent(replyId)}`, 'cpftReply', 'popup,width=600,height=560')
+  let router = isXweb && findXwebRouter()
+  if (router) {
+    router.navigate({href: `/compose/post?in_reply_to=${encodeURIComponent(replyId)}`})
+  } else if (History_push) {
+    History_push({pathname: '/compose/post', state: {inReplyToStatusId: replyId, isSelfThreadReply: false}})
+  } else {
+    window.open(`/intent/post?in_reply_to=${encodeURIComponent(replyId)}`, 'cpftReply', 'popup,width=600,height=560')
+  }
 }
 
 /**
@@ -5111,10 +5414,23 @@ function keepInlineRepliesInView($el) {
 function addTimelineInlineReplies($tweet, tweetId, path) {
   let $container = createInlineRepliesContainer(tweetId, path, getTweetInfo(tweetId)?.reply_count ?? null)
   $container.classList.add('cpftRepliesRoot')
-  let $tweetText = $tweet.querySelector('[data-testid="tweetText"]')
-  $container.style.fontFamily = getComputedStyle($tweetText || $tweet).fontFamily
+  $container.style.fontFamily = getTweetFontFamily($tweet)
   $container.addEventListener('click', onInlineRepliesClick)
   $tweet.after($container)
+}
+
+/**
+ * The font Twitter uses for a tweet's text. A media-only tweet has no text,
+ * and the tweet element itself has no font, so fall back to its name.
+ * @param {Element} $tweet
+ */
+function getTweetFontFamily($tweet) {
+  let $text = isXweb
+    ? $tweet.querySelector('article [dir="auto"][class~="whitespace-pre-wrap"]') || $tweet.querySelector('article')
+    : $tweet.querySelector('[data-testid="tweetText"]') || $tweet.querySelector('[data-testid="User-Name"] [dir]')
+  return ($text && getComputedStyle($text).fontFamily) ||
+    fontFamilyRule?.style.fontFamily ||
+    '"TwitterChirp", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif'
 }
 
 /**
@@ -5139,7 +5455,7 @@ function toggleTimelineInlineReplies($tweet, {id, path}) {
 /**
  * Twitter re-renders timeline items as they scroll in and out of view, so put
  * back any expanded replies which were removed.
- * @param {HTMLElement} $timeline
+ * @param {ParentNode} $timeline
  */
 function restoreTimelineInlineReplies($timeline) {
   if (!config.enabled || !config.inlineReplies) return
@@ -5168,6 +5484,17 @@ function removeTimelineInlineReplies({clearCache = true} = {}) {
   }
 }
 
+function navigateReplyLink(pathname, search = '', hash = '') {
+  let router = isXweb && findXwebRouter()
+  if (router) {
+    router.navigate({href: pathname + search + hash})
+    return true
+  }
+  if (!History_push) return false
+  History_push({pathname, search, hash, query: {}})
+  return true
+}
+
 /** @param {MouseEvent} e */
 function onInlineRepliesClick(e) {
   if (e.defaultPrevented || e.button != 0 || !(e.target instanceof Element)) return
@@ -5176,15 +5503,10 @@ function onInlineRepliesClick(e) {
   let $link = /** @type {HTMLAnchorElement} */ (e.target.closest('a[href]'))
   if ($link) {
     // Navigate within the app for internal links
-    if ($link.origin == location.origin && $link.target != '_blank' && !hasModifier && History_push) {
+    if ($link.origin == location.origin && $link.target != '_blank' && !hasModifier &&
+        navigateReplyLink($link.pathname, $link.search, isXweb ? $link.hash : '')) {
       e.preventDefault()
       e.stopPropagation()
-      History_push({
-        pathname: $link.pathname,
-        hash: '',
-        query: {},
-        search: $link.search,
-      })
     }
     return
   }
@@ -5276,7 +5598,9 @@ function interceptTimelineTweetClicks() {
 
     let $tweet = e.target.closest(Selectors.TWEET)
     if (!$tweet || !$tweet.closest(Selectors.TIMELINE)) return
-    if (e.target.closest(INLINE_REPLIES_IGNORE_CLICK_SELECTOR)) return
+    let $interactive = e.target.closest(isXweb ? `${INLINE_REPLIES_IGNORE_CLICK_SELECTOR}, [data-engagement-action]` : INLINE_REPLIES_IGNORE_CLICK_SELECTOR)
+    if ($interactive && (!isXweb || $interactive !== $tweet)) return
+    if (isXweb && e.target.closest(XWEB_QUOTE)) return
     // Don't toggle when the user is selecting text
     if (!window.getSelection()?.isCollapsed) return
 
@@ -5360,35 +5684,59 @@ function rememberQuoteSearchRequest(url) {
 
 /** @param {string} tweetId @param {?string} cursor @param {AbortSignal} signal */
 async function fetchQuoteList(tweetId, cursor, signal) {
-  let native = getNativePreviewApi()
-  if (native?.queryId) quoteSearchRequest.path = `/i/api/graphql/${native.queryId}/SearchTimeline`
-  let headers = getApiHeaders()
-  if (native) headers['x-client-transaction-id'] = await native.transaction(location.origin, quoteSearchRequest.path.replace(/^\/i\/api/, ''), 'GET')
-  signal?.throwIfAborted()
-  let params = new URLSearchParams({
-    variables: JSON.stringify({rawQuery: `quoted_tweet_id:${tweetId} OR url:"status/${tweetId}/video" OR url:"status/${tweetId}/photo"`, count: 20, querySource: 'tdqt', product: 'Latest', ...(cursor && {cursor})}),
-    features: quoteSearchRequest.features || tweetDetailRequest.features,
-    fieldToggles: quoteSearchRequest.fieldToggles || tweetDetailRequest.fieldToggles,
-  })
-  let response = await fetch(`${quoteSearchRequest.path}?${params}`, {credentials: 'include', headers, signal})
-  if (!response.ok) throw new Error(`HTTP ${response.status}`)
-  let body = await response.json()
-  let instructions = body.data?.search_by_raw_query?.search_timeline?.timeline?.instructions
+  let rawQuery = `quoted_tweet_id:${tweetId} OR url:"status/${tweetId}/video" OR url:"status/${tweetId}/photo"`
+  let body
+  if (isXweb) {
+    let getVariables = () => {
+      let template = xwebRequestProfiles.get('SearchTimeline')?.variables || {}
+      return {...getXwebQueryFeatures(), ...template, rawQuery,
+        count: 20, product: 'Latest', cursor: cursor || null,
+        querySource: 'tdqt', withMediaGridTweet: false,
+      }
+    }
+    try {
+      body = await xwebGraphql('SearchTimeline', getVariables(), signal)
+    } catch (error) {
+      signal?.throwIfAborted()
+      let previous = xwebRequestProfiles.get('SearchTimeline')
+      if (previous) throw error
+      await findXwebSearchOperation(rawQuery, signal)
+      if (!xwebRequestProfiles.has('SearchTimeline')) throw error
+      body = await xwebGraphql('SearchTimeline', getVariables(), signal)
+    }
+  } else {
+    let native = getNativePreviewApi()
+    if (native?.queryId) quoteSearchRequest.path = `/i/api/graphql/${native.queryId}/SearchTimeline`
+    let headers = getApiHeaders()
+    if (native) headers['x-client-transaction-id'] = await native.transaction(location.origin, quoteSearchRequest.path.replace(/^\/i\/api/, ''), 'GET')
+    signal?.throwIfAborted()
+    let params = new URLSearchParams({
+      variables: JSON.stringify({rawQuery, count: 20, querySource: 'tdqt', product: 'Latest', ...(cursor && {cursor})}),
+      features: quoteSearchRequest.features || tweetDetailRequest.features,
+      fieldToggles: quoteSearchRequest.fieldToggles || tweetDetailRequest.fieldToggles,
+    })
+    let response = await fetch(`${quoteSearchRequest.path}?${params}`, {credentials: 'include', headers, signal})
+    if (!response.ok) throw new Error(`HTTP ${response.status}`)
+    body = await response.json()
+  }
+  const timeline = body.data?.search_by_raw_query?.search_timeline?.timeline ?? body.data?.search?.search_timeline?.timeline
+  let instructions = timeline?.instructions ?? (Array.isArray(timeline?.entries)
+    ? [{entries: timeline.entries}] : null)
   if (!Array.isArray(instructions)) throw new Error(body.errors?.[0]?.message || 'Could not load Quote Tweets')
   let quotes = []
   let nextCursor = null
   for (let instruction of instructions) {
     let entries = instruction.entries || (instruction.entry ? [instruction.entry] : [])
-    let items = instruction.moduleItems || []
+    let items = instruction.moduleItems || instruction.module_items || []
     for (let entry of entries) {
-      let content = entry.content?.itemContent || entry.content
+      let content = entry.content?.itemContent || entry.content?.item_content || entry.content
       if (!content) continue
-      if (content.cursorType == 'Bottom' || entry.entryId?.startsWith('cursor-bottom-')) nextCursor = content.value || null
+      if ((content.cursorType ?? content.cursor_type) == 'Bottom' || (entry.entryId ?? entry.entry_id)?.startsWith('cursor-bottom-')) nextCursor = content.value || null
       items = items.concat(entry.content.items || [{item: {itemContent: content}}])
     }
     for (let item of items) {
-      let content = item.item?.itemContent || item.itemContent
-      if (content?.promotedMetadata) continue
+      let content = item.item?.itemContent || item.item?.content || item.itemContent || item.content
+      if (content?.promotedMetadata || content?.promoted_metadata) continue
       let quote = parseInlineReply(content?.tweet_results?.result)
       if (!quote) continue
       let sharesMedia = (quote.entities?.urls || []).some(entity => {
@@ -5533,6 +5881,25 @@ function getQuotePreviewTarget($target) {
   if ($custom) {
     let match = $custom.pathname.match(URL_TWEET_BASE_RE)
     return match ? {id: match[2], path: $custom.pathname, resolveQuote: false, source: $custom} : null
+  }
+  if (isXweb) {
+    let $quote = /** @type {HTMLElement} */ ($target.closest(XWEB_QUOTE))
+    let $owner = $target.closest(Selectors.TWEET)
+    if (!$quote || !$owner || $target.closest(XWEB_VIDEO)) return null
+    let $link = $target.closest('a, button, input, [role="button"]')
+    if ($link && $quote.contains($link) && $link !== $quote) return null
+    let path = $quote.getAttribute('data-href')
+    if (!path) {
+      let link = /** @type {HTMLAnchorElement} */ ($quote.querySelector(':scope > a[href*="/status/"], a:has(time)'))
+      path = link?.pathname
+    }
+    let match = path?.match(URL_TWEET_BASE_RE)
+    if (match) return {id: match[2], path: `/${match[1]}/status/${match[2]}`, resolveQuote: false, source: $quote}
+    let owner = getTweetPermalink($owner)
+    if (!owner) return null
+    let depth = 1
+    for (let $el = $quote.parentElement.closest(XWEB_QUOTE); $el; $el = $el.parentElement.closest(XWEB_QUOTE)) depth++
+    return {...owner, resolveQuote: depth, source: $quote}
   }
   // Respect real links and native controls within a quoted card.
   if ($target.closest('a, button, video, input, [role="button"]')) return null
@@ -5841,6 +6208,8 @@ function hideImagePreview() {
 /** @param {Element} $target @returns {?{source: HTMLElement, image: HTMLImageElement}} */
 function getHoverImage($target) {
   let $source = /** @type {HTMLElement} */ ($target.closest('[data-testid="tweetPhoto"], .cpftInlineReplyMediaItem, .cpftReaderPhoto'))
+  if (!$source && isXweb) $source = /** @type {HTMLElement} */ ($target.closest(XWEB_PHOTO))
+  if (isXweb && $source?.matches(XWEB_PHOTO) && $source.querySelector(XWEB_VIDEO)) return null
   if (!$source && $target.matches('a[href*="/photo/"]')) $source = $target.querySelector('[data-testid="tweetPhoto"]')
   if (!$source || $source.closest('.cpftSensitive, .cpftReaderSensitive')) return null
   // Twitter also uses tweetPhoto for unplayed video posters. The media URL and
@@ -5938,7 +6307,7 @@ function interceptQuoteAndImagePreviews() {
     if (imagePreview || !config.enabled || !config.hoverImagePreview || e.pointerType == 'touch' || e.buttons || !(e.target instanceof Element)) return
     if (e.timeStamp - lastMoveCheck < 150) return
     lastMoveCheck = e.timeStamp
-    if (!e.target.closest('[data-testid="tweetPhoto"], .cpftInlineReplyMediaItem, .cpftReaderPhoto')) return
+    if (!e.target.closest('[data-testid="tweetPhoto"], .cpftInlineReplyMediaItem, .cpftReaderPhoto') && !(isXweb && e.target.closest(XWEB_PHOTO))) return
     let target = getHoverImage(e.target)
     if (target && target.source !== dismissedPreviewSource) showImagePreview(target.source, target.image)
   }, {capture: true, passive: true})
@@ -6334,52 +6703,597 @@ function createAskButton(tweetId, path) {
   }, createSvgIcon(ASK_ICON_PATH))
 }
 
+const LATEX_SYMBOLS = {
+  alpha: 'α', beta: 'β', gamma: 'γ', delta: 'δ', epsilon: 'ε', varepsilon: 'ϵ',
+  zeta: 'ζ', eta: 'η', theta: 'θ', vartheta: 'ϑ', iota: 'ι', kappa: 'κ',
+  lambda: 'λ', mu: 'μ', nu: 'ν', xi: 'ξ', omicron: 'ο', pi: 'π', varpi: 'ϖ',
+  rho: 'ρ', varrho: 'ϱ', sigma: 'σ', varsigma: 'ς', tau: 'τ', upsilon: 'υ',
+  phi: 'φ', varphi: 'ϕ', chi: 'χ', psi: 'ψ', omega: 'ω',
+  Gamma: 'Γ', Delta: 'Δ', Theta: 'Θ', Lambda: 'Λ', Xi: 'Ξ', Pi: 'Π',
+  Sigma: 'Σ', Upsilon: 'Υ', Phi: 'Φ', Psi: 'Ψ', Omega: 'Ω',
+  cdot: '·', cdots: '⋯', ldots: '…', dots: '…', vdots: '⋮', ddots: '⋱',
+  times: '×', div: '÷', pm: '±', mp: '∓', ast: '∗', star: '⋆', circ: '∘', bullet: '•',
+  le: '≤', leq: '≤', ge: '≥', geq: '≥', ne: '≠', neq: '≠', approx: '≈',
+  sim: '∼', simeq: '≃', cong: '≅', equiv: '≡', propto: '∝', ll: '≪', gg: '≫',
+  infty: '∞', partial: '∂', nabla: '∇', forall: '∀', exists: '∃', nexists: '∄',
+  emptyset: '∅', varnothing: '∅', in: '∈', notin: '∉', ni: '∋',
+  subset: '⊂', subseteq: '⊆', supset: '⊃', supseteq: '⊇', cup: '∪', cap: '∩', setminus: '∖',
+  to: '→', rightarrow: '→', leftarrow: '←', leftrightarrow: '↔', Rightarrow: '⇒',
+  Leftarrow: '⇐', Leftrightarrow: '⇔', mapsto: '↦', uparrow: '↑', downarrow: '↓',
+  land: '∧', lor: '∨', lnot: '¬', neg: '¬', implies: '⇒', iff: '⇔',
+  angle: '∠', perp: '⊥', parallel: '∥', mid: '∣', prime: '′',
+  lfloor: '⌊', rfloor: '⌋', lceil: '⌈', rceil: '⌉', langle: '⟨', rangle: '⟩',
+  aleph: 'ℵ', hbar: 'ℏ', ell: 'ℓ', Re: 'ℜ', Im: 'ℑ',
+  sum: '∑', prod: '∏', coprod: '∐', int: '∫', iint: '∬', iiint: '∭', oint: '∮',
+  bigcup: '⋃', bigcap: '⋂', bigvee: '⋁', bigwedge: '⋀',
+}
+const LATEX_LARGE_OPERATORS = new Set([
+  'sum', 'prod', 'coprod', 'int', 'iint', 'iiint', 'oint', 'bigcup', 'bigcap',
+  'bigvee', 'bigwedge', 'lim', 'limsup', 'liminf', 'max', 'min', 'sup', 'inf', 'det', 'gcd',
+])
+const LATEX_SPACES = { ',': '0.17em', ':': '0.22em', ';': '0.28em', '!': '-0.17em', ' ': '0.33em' }
+
 /**
- * Renders inline markdown from an answer: links, bold, italics and code.
+ * Renders a math run, italicising Latin letters and leaving numbers and
+ * operators upright.
+ * @param {string} text
+ */
+function renderAskMathText(text) {
+  let $nodes = []
+  let run = ''
+  let italic = false
+  let flush = () => {
+    if (!run) return
+    $nodes.push(createEl('span', {className: italic ? 'cpftMathVar' : 'cpftMathChar'}, run))
+    run = ''
+  }
+  for (let char of text.replace(/\s+/g, '')) {
+    let nextItalic = /[A-Za-z]/.test(char)
+    if (nextItalic != italic) {
+      flush()
+      italic = nextItalic
+    }
+    run += char
+  }
+  flush()
+  return $nodes
+}
+
+/**
+ * A deliberately small TeX renderer for the maths an assistant answer is
+ * likely to contain. It builds DOM directly, so no markup from the model is
+ * trusted.
+ * @param {string} source
+ * @param {boolean} display
+ */
+function createLatexParser(source, display) {
+  let pos = 0
+  let length = source.length
+
+  function skipSpaces() {
+    while (pos < length && /\s/.test(source[pos])) pos++
+  }
+
+  function parseArgument() {
+    skipSpaces()
+    if (pos >= length) return []
+    if (source[pos] == '{') {
+      pos++
+      return parseSequence('}')
+    }
+    return parseSingleAtom().nodes
+  }
+
+  function parseRawArgument() {
+    skipSpaces()
+    if (source[pos] != '{') return source[pos++] || ''
+    pos++
+    let start = pos
+    let depth = 1
+    while (pos < length && depth > 0) {
+      if (source[pos] == '{') depth++
+      else if (source[pos] == '}') {
+        depth--
+        if (depth == 0) break
+      }
+      pos++
+    }
+    let value = source.slice(start, pos)
+    pos++
+    return value
+  }
+
+  function parseNamedCommand(name) {
+    if (name == 'frac' || name == 'dfrac' || name == 'tfrac' || name == 'cfrac') {
+      let numerator = parseArgument()
+      let denominator = parseArgument()
+      return {nodes: [createEl('span', {className: 'cpftMathFrac'},
+        createEl('span', {className: 'cpftMathNum'}, numerator),
+        createEl('span', {className: 'cpftMathDen'}, denominator),
+      )]}
+    }
+    if (name == 'binom' || name == 'dbinom' || name == 'tbinom') {
+      let top = parseArgument()
+      let bottom = parseArgument()
+      return {nodes: [createEl('span', {className: 'cpftMathBinom'},
+        createEl('span', {className: 'cpftMathParen'}, '('),
+        createEl('span', {className: 'cpftMathBinomStack'},
+          createEl('span', {className: 'cpftMathBinomTop'}, top),
+          createEl('span', {className: 'cpftMathBinomBottom'}, bottom),
+        ),
+        createEl('span', {className: 'cpftMathParen'}, ')'),
+      )]}
+    }
+    if (name == 'sqrt') {
+      skipSpaces()
+      let index = null
+      if (source[pos] == '[') {
+        pos++
+        let start = pos
+        while (pos < length && source[pos] != ']') pos++
+        index = createLatexParser(source.slice(start, pos), false).parse()
+        pos++
+      }
+      let radicand = parseArgument()
+      let $sqrt = createEl('span', {className: 'cpftMathSqrt'})
+      if (index) $sqrt.append(createEl('span', {className: 'cpftMathSqrtIndex'}, index))
+      $sqrt.append(
+        createEl('span', {className: 'cpftMathRadical'}, '√'),
+        createEl('span', {className: 'cpftMathRadicand'}, radicand),
+      )
+      return {nodes: [$sqrt]}
+    }
+    if (name == 'text' || name == 'textrm' || name == 'textnormal' || name == 'mbox' || name == 'operatorname') {
+      return {nodes: [createEl('span', {className: 'cpftMathText'}, parseRawArgument().replace(/ /g, '\u00a0'))]}
+    }
+    if (name == 'mathrm' || name == 'mathbf' || name == 'mathit' || name == 'mathsf' || name == 'mathtt') {
+      let className = {
+        mathrm: 'cpftMathRm',
+        mathbf: 'cpftMathBold',
+        mathit: 'cpftMathItalic',
+        mathsf: 'cpftMathSans',
+        mathtt: 'cpftMathMono',
+      }[name]
+      return {nodes: [createEl('span', {className}, parseRawArgument().replace(/ /g, '\u00a0'))]}
+    }
+    if (name == 'mathbb') {
+      let blackboard = {C: 'ℂ', H: 'ℍ', N: 'ℕ', P: 'ℙ', Q: 'ℚ', R: 'ℝ', Z: 'ℤ'}
+      return {nodes: [createEl('span', {className: 'cpftMathRm'}, parseRawArgument().replace(/[A-Z]/g, char => blackboard[char] || char))]}
+    }
+    if (name == 'overline' || name == 'bar') {
+      return {nodes: [createEl('span', {className: 'cpftMathOverline'}, parseArgument())]}
+    }
+    if (name == 'underline') {
+      return {nodes: [createEl('span', {className: 'cpftMathUnderline'}, parseArgument())]}
+    }
+    if (name == 'left' || name == 'right') {
+      skipSpaces()
+      if (source[pos] == '.') pos++
+      return {nodes: []}
+    }
+    if (name == 'begin' || name == 'end') {
+      parseRawArgument()
+      return {nodes: []}
+    }
+    if (name == 'quad' || name == 'qquad') {
+      return {nodes: [createEl('span', {className: 'cpftMathSpace', style: `width:${name == 'quad' ? '1em' : '2em'}`})]}
+    }
+    if (name == 'limits' || name == 'nolimits' || name == 'displaystyle' || name == 'textstyle') {
+      return {nodes: []}
+    }
+    if (LATEX_SYMBOLS[name]) {
+      return {
+        nodes: [createEl('span', {className: 'cpftMathSymbol'}, LATEX_SYMBOLS[name])],
+        largeOp: LATEX_LARGE_OPERATORS.has(name),
+      }
+    }
+    if (LATEX_LARGE_OPERATORS.has(name)) {
+      return {nodes: [createEl('span', {className: 'cpftMathOperator'}, name)], largeOp: true}
+    }
+    return {nodes: [createEl('span', {className: 'cpftMathCommand'}, name)]}
+  }
+
+  function parseCommand() {
+    pos++
+    if (pos >= length) return {nodes: []}
+    let char = source[pos]
+    if (char == '\\') {
+      pos++
+      return {nodes: [createEl('br')]}
+    }
+    if (/[A-Za-z]/.test(char)) {
+      let start = pos
+      while (pos < length && /[A-Za-z]/.test(source[pos])) pos++
+      return parseNamedCommand(source.slice(start, pos))
+    }
+    pos++
+    if (char == '{' || char == '}' || char == '_' || char == '%' || char == '&' || char == '#' || char == '$') {
+      return {nodes: renderAskMathText(char)}
+    }
+    if (char == ' ' || char == '\t' || char == '\n') {
+      return {nodes: [createEl('span', {className: 'cpftMathSpace', style: 'width:0.33em'})]}
+    }
+    if (LATEX_SPACES[char]) {
+      return {nodes: [createEl('span', {className: 'cpftMathSpace', style: `width:${LATEX_SPACES[char]}`})]}
+    }
+    return {nodes: renderAskMathText(char)}
+  }
+
+  function parseSingleAtom() {
+    let char = source[pos]
+    if (char == '\\') return parseCommand()
+    if (char == '{') {
+      pos++
+      return {nodes: parseSequence('}')}
+    }
+    pos++
+    return {nodes: renderAskMathText(char)}
+  }
+
+  function applyScripts(atom) {
+    let superscript = null
+    let subscript = null
+    skipSpaces()
+    while (pos < length && (source[pos] == '^' || source[pos] == '_')) {
+      let kind = source[pos++]
+      let argument = parseArgument()
+      if (kind == '^') superscript = argument
+      else subscript = argument
+      skipSpaces()
+    }
+    if (!superscript && !subscript) return atom.nodes
+    if (atom.largeOp && display) {
+      let $limits = createEl('span', {className: 'cpftMathLimits'})
+      if (superscript) $limits.append(createEl('span', {className: 'cpftMathLimitTop'}, superscript))
+      $limits.append(createEl('span', {className: 'cpftMathLimitOp'}, atom.nodes))
+      if (subscript) $limits.append(createEl('span', {className: 'cpftMathLimitBottom'}, subscript))
+      return [$limits]
+    }
+    if (superscript && subscript) {
+      return [createEl('span', {className: 'cpftMathScripts'},
+        createEl('span', {className: 'cpftMathBase'}, atom.nodes),
+        createEl('sup', {className: 'cpftMathSup'}, superscript),
+        createEl('sub', {className: 'cpftMathSub'}, subscript),
+      )]
+    }
+    let $script = createEl('span', {className: 'cpftMathScript'}, atom.nodes)
+    $script.append(createEl(superscript ? 'sup' : 'sub', {className: 'cpftMathSup'}, superscript || subscript))
+    return [$script]
+  }
+
+  function parseSequence(stop) {
+    let $nodes = []
+    while (pos < length) {
+      let char = source[pos]
+      if (stop && char == stop) {
+        pos++
+        break
+      }
+      if (char == '}') {
+        pos++
+        break
+      }
+      if (char == '\\') {
+        $nodes.push(...applyScripts(parseCommand()))
+      } else if (char == '{') {
+        pos++
+        $nodes.push(...applyScripts({nodes: parseSequence('}')}))
+      } else if (char == '^' || char == '_') {
+        $nodes.push(...applyScripts({nodes: []}))
+      } else if (char == '&' || char == '~') {
+        pos++
+        $nodes.push(createEl('span', {className: 'cpftMathSpace'}, '\u00a0'))
+      } else {
+        let start = pos
+        while (pos < length && !/[\\{}^_&~]/.test(source[pos])) pos++
+        $nodes.push(...applyScripts({nodes: renderAskMathText(source.slice(start, pos))}))
+      }
+    }
+    return $nodes
+  }
+
+  return {
+    parse() {
+      return parseSequence(null)
+    },
+  }
+}
+
+/**
+ * @param {string} tex
+ * @param {boolean} display
+ */
+function renderLatex(tex, display) {
+  let $math = createEl('span', {className: `cpftMath${display ? ' cpftMathDisplay' : ''}`})
+  $math.append(...createLatexParser(tex, display).parse())
+  return $math
+}
+
+/**
+ * Finds inline maths at the start of a string.
+ * @param {string} rest
+ * @param {string} text
+ * @param {number} pos
+ */
+function matchAskMath(rest, text, pos) {
+  if (rest.startsWith('\\(')) {
+    let end = rest.indexOf('\\)', 2)
+    if (end > 1) return {tex: rest.slice(2, end), display: false, length: end + 2}
+  }
+  if (rest.startsWith('\\[')) {
+    let end = rest.indexOf('\\]', 2)
+    if (end > 1) return {tex: rest.slice(2, end), display: true, length: end + 2}
+  }
+  if (rest.startsWith('$$')) {
+    let end = rest.indexOf('$$', 2)
+    if (end > 1) return {tex: rest.slice(2, end), display: true, length: end + 2}
+  }
+  // A lone dollar is usually a currency amount, so only treat it as maths when
+  // it is not attached to a word and does not look like a price.
+  if (rest[0] == '$' && !(pos > 0 && /[A-Za-z0-9]/.test(text[pos - 1]))) {
+    let match = rest.match(/^\$(?![\s$])([^$\n]*?[^\s$])\$(?!\d)/)
+    if (match && !/^[\d.,]+$/.test(match[1])) {
+      return {tex: match[1], display: false, length: match[0].length}
+    }
+  }
+  return null
+}
+
+/**
+ * Renders inline markdown and LaTeX from an answer.
  * @param {string} text
  */
 function renderAskInline(text) {
   let $fragment = document.createDocumentFragment()
-  let pattern = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|\*\*([^*]+)\*\*|\*([^*\s][^*]*)\*|`([^`]+)`|(https?:\/\/[^\s<]*[^\s<.,;:!?)\]'"])/g
   let pos = 0
-  for (let match of text.matchAll(pattern)) {
-    $fragment.append(text.slice(pos, match.index))
-    if (match[1]) {
-      $fragment.append(createEl('a', {href: match[2], target: '_blank', rel: 'noopener noreferrer'}, match[1]))
-    } else if (match[3]) {
-      $fragment.append(createEl('strong', {}, match[3]))
-    } else if (match[4]) {
-      $fragment.append(createEl('em', {}, match[4]))
-    } else if (match[5]) {
-      $fragment.append(createEl('code', {}, match[5]))
-    } else {
-      $fragment.append(createEl('a', {href: match[6], target: '_blank', rel: 'noopener noreferrer'}, match[6]))
+
+  while (pos < text.length) {
+    let rest = text.slice(pos)
+
+    let code = rest.match(/^(`+)([\s\S]*?)\1/)
+    if (code) {
+      let value = code[2]
+      if (value.startsWith(' ') && value.endsWith(' ') && value.trim()) value = value.slice(1, -1)
+      $fragment.append(createEl('code', {className: 'cpftAskInlineCode'}, value))
+      pos += code[0].length
+      continue
     }
-    pos = match.index + match[0].length
+
+    let math = matchAskMath(rest, text, pos)
+    if (math) {
+      $fragment.append(renderLatex(math.tex, math.display))
+      pos += math.length
+      continue
+    }
+
+    let image = rest.match(/^!\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)/)
+    if (image) {
+      $fragment.append(createEl('a', {href: image[2], target: '_blank', rel: 'noopener noreferrer'}, image[1] || image[2]))
+      pos += image[0].length
+      continue
+    }
+
+    let link = rest.match(/^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/)
+    if (link) {
+      $fragment.append(createEl('a', {href: link[2], target: '_blank', rel: 'noopener noreferrer'}, renderAskInline(link[1])))
+      pos += link[0].length
+      continue
+    }
+
+    let autolink = rest.match(/^<(https?:\/\/[^\s<>]+)>/)
+    if (autolink) {
+      $fragment.append(createEl('a', {href: autolink[1], target: '_blank', rel: 'noopener noreferrer'}, autolink[1]))
+      pos += autolink[0].length
+      continue
+    }
+
+    let bareUrl = rest.match(/^https?:\/\/[^\s<]*[^\s<.,;:!?)\]'"]/)
+    if (bareUrl) {
+      $fragment.append(createEl('a', {href: bareUrl[0], target: '_blank', rel: 'noopener noreferrer'}, bareUrl[0]))
+      pos += bareUrl[0].length
+      continue
+    }
+
+    let boldItalic = rest.match(/^\*\*\*(?!\s)([\s\S]*?[^\s*])\*\*\*/)
+    if (boldItalic) {
+      $fragment.append(createEl('strong', {}, createEl('em', {}, renderAskInline(boldItalic[1]))))
+      pos += boldItalic[0].length
+      continue
+    }
+    let bold = rest.match(/^\*\*(?!\s)([\s\S]*?[^\s*])\*\*/) || rest.match(/^__(?!\s)([\s\S]*?[^\s_])__/)
+    if (bold && !(rest.startsWith('__') && pos > 0 && /\w/.test(text[pos - 1]))) {
+      $fragment.append(createEl('strong', {}, renderAskInline(bold[1])))
+      pos += bold[0].length
+      continue
+    }
+    let strike = rest.match(/^~~(?!\s)([\s\S]*?[^\s])~~/)
+    if (strike) {
+      $fragment.append(createEl('del', {}, renderAskInline(strike[1])))
+      pos += strike[0].length
+      continue
+    }
+    let italic = rest.match(/^\*(?![\s*])([^*]*?[^\s*])\*/)
+    if (italic && !(pos > 0 && /\w/.test(text[pos - 1]))) {
+      $fragment.append(createEl('em', {}, renderAskInline(italic[1])))
+      pos += italic[0].length
+      continue
+    }
+    let italicUnderscore = rest.match(/^_(?![\s_])([^_]*?[^\s_])_(?!\w)/)
+    if (italicUnderscore && !(pos > 0 && /[\w]/.test(text[pos - 1]))) {
+      $fragment.append(createEl('em', {}, renderAskInline(italicUnderscore[1])))
+      pos += italicUnderscore[0].length
+      continue
+    }
+
+    if (text[pos] == '\n') {
+      $fragment.append(createEl('br'))
+      pos++
+      continue
+    }
+    $fragment.append(text[pos])
+    pos++
   }
-  $fragment.append(text.slice(pos))
   return $fragment
 }
 
 /** @param {string} answer */
 function renderAskAnswer(answer) {
   let $answer = createEl('div', {className: 'cpftAskAnswer', dir: 'auto'})
-  let $list = null
-  for (let line of answer.split(/\r?\n/)) {
-    let item = line.match(/^\s*(?:[-*•]|\d+[.)])\s+(.*)$/)
-    let heading = line.match(/^#{1,6}\s+(.*)$/)
-    if (item) {
-      if (!$list) $answer.append($list = createEl('ul'))
-      $list.append(createEl('li', {}, renderAskInline(item[1])))
+  let lines = String(answer ?? '').replace(/\r\n?/g, '\n').split('\n')
+  let paragraph = []
+  let listStack = []
+  let index = 0
+
+  function flushParagraph() {
+    if (!paragraph.length) return
+    let text = ''
+    paragraph.forEach((part, partIndex) => {
+      if (partIndex > 0) text += paragraph[partIndex - 1].hardBreak ? '\n' : ' '
+      text += part.text
+    })
+    paragraph = []
+    $answer.append(createEl('p', {}, renderAskInline(text)))
+  }
+
+  function clearLists() {
+    listStack = []
+  }
+
+  function addListItem(type, indent, content) {
+    while (listStack.length && indent < listStack[listStack.length - 1].indent) listStack.pop()
+    let current = listStack[listStack.length - 1]
+    if (!current || indent > current.indent) {
+      let $list = createEl(type == 'ol' ? 'ol' : 'ul')
+      if (current?.item) current.item.append($list)
+      else $answer.append($list)
+      current = {element: $list, indent, type, item: null}
+      listStack.push(current)
+    } else if (current.type != type) {
+      let $list = createEl(type == 'ol' ? 'ol' : 'ul')
+      current.element.after($list)
+      current = {element: $list, indent, type, item: null}
+      listStack.push(current)
+    }
+    let $item = createEl('li', {}, renderAskInline(content))
+    current.element.append($item)
+    current.item = $item
+  }
+
+  while (index < lines.length) {
+    let line = lines[index]
+
+    if (!line.trim()) {
+      flushParagraph()
+      index++
       continue
     }
-    $list = null
-    if (heading) {
-      $answer.append(createEl('p', {}, createEl('strong', {}, renderAskInline(heading[1]))))
-    } else if (line.trim()) {
-      $answer.append(createEl('p', {}, renderAskInline(line.trim())))
+
+    let fence = line.match(/^\s*(`{3,}|~{3,})\s*(.*)$/)
+    if (fence) {
+      flushParagraph()
+      clearLists()
+      let marker = fence[1]
+      let language = (fence[2] || '').trim().split(/\s+/)[0]
+      let codeLines = []
+      index++
+      while (index < lines.length) {
+        let candidate = lines[index].trim()
+        if (candidate.length >= marker.length && candidate == marker[0].repeat(candidate.length)) break
+        codeLines.push(lines[index])
+        index++
+      }
+      index++
+      let $block = createEl('div', {className: 'cpftAskCode'})
+      if (language) $block.append(createEl('div', {className: 'cpftAskCodeLang'}, language))
+      $block.append(createEl('pre', {className: 'cpftAskCodeBlock'}, createEl('code', {}, codeLines.join('\n'))))
+      $answer.append($block)
+      continue
     }
+
+    let displayMath = line.match(/^\s*(\$\$|\\\[)(.*)$/)
+    if (displayMath) {
+      flushParagraph()
+      clearLists()
+      let open = displayMath[1]
+      let close = open == '$$' ? '$$' : '\\]'
+      let mathLines = []
+      let rest = displayMath[2]
+      let closeAt = rest.indexOf(close)
+      if (closeAt >= 0) {
+        mathLines.push(rest.slice(0, closeAt))
+      } else {
+        if (rest.trim()) mathLines.push(rest)
+        index++
+        while (index < lines.length) {
+          closeAt = lines[index].indexOf(close)
+          if (closeAt >= 0) {
+            mathLines.push(lines[index].slice(0, closeAt))
+            break
+          }
+          mathLines.push(lines[index])
+          index++
+        }
+      }
+      index++
+      $answer.append(renderLatex(mathLines.join('\n'), true))
+      continue
+    }
+
+    let heading = line.match(/^\s{0,3}#{1,6}\s+(.*?)\s*#*\s*$/)
+    if (heading) {
+      flushParagraph()
+      clearLists()
+      $answer.append(createEl('p', {className: 'cpftAskHeading'}, createEl('strong', {}, renderAskInline(heading[1]))))
+      index++
+      continue
+    }
+
+    if (/^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/.test(line)) {
+      flushParagraph()
+      clearLists()
+      $answer.append(createEl('hr'))
+      index++
+      continue
+    }
+
+    if (/^\s{0,3}>/.test(line)) {
+      flushParagraph()
+      clearLists()
+      let quoteLines = []
+      while (index < lines.length && /^\s{0,3}>/.test(lines[index])) {
+        quoteLines.push(lines[index].replace(/^\s{0,3}>\s?/, ''))
+        index++
+      }
+      $answer.append(createEl('blockquote', {}, renderAskAnswer(quoteLines.join('\n'))))
+      continue
+    }
+
+    let item = line.match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/)
+    if (item) {
+      flushParagraph()
+      let indent = item[1].replace(/\t/g, '  ').length
+      addListItem(/\d/.test(item[2]) ? 'ol' : 'ul', indent, item[3])
+      index++
+      continue
+    }
+
+    if (listStack.length && /^\s{2,}\S/.test(line)) {
+      let current = listStack[listStack.length - 1]
+      if (current.item) {
+        current.item.append(' ', renderAskInline(line.trim()))
+        index++
+        continue
+      }
+    }
+
+    clearLists()
+    paragraph.push({
+      text: line.trim().replace(/\\$/, ''),
+      hardBreak: / {2,}$/.test(line) || /\\$/.test(line),
+    })
+    index++
   }
+  flushParagraph()
   return $answer
 }
 
@@ -6438,6 +7352,14 @@ function createAskPanel(tweetId) {
  * @param {Element} $tweet
  */
 function getTweetActionBar($tweet) {
+  if (isXweb) {
+    for (let $reply of $tweet.querySelectorAll('[data-engagement-action="reply"], button:has(svg[data-icon="icon-reply"])')) {
+      if ($reply.closest(XWEB_QUOTE)) continue
+      let $group = /** @type {HTMLElement} */ ($reply.closest('[role="group"]'))
+      if ($group) return $group
+    }
+    return null
+  }
   return /** @type {HTMLElement} */ ($tweet.querySelector('[data-testid="reply"]')?.closest('[role="group"]'))
 }
 
@@ -6452,7 +7374,7 @@ function syncNativeAskPanel($tweet, tweetId) {
   // An answer shown in the reader doesn't also go below the post
   let $panel = config.askAboutPosts && !askPanelsInReader.has(tweetId) ? createAskPanel(tweetId) : null
   if ($panel) {
-    $panel.style.fontFamily = getComputedStyle($tweet.querySelector('[data-testid="tweetText"]') || $tweet).fontFamily
+    $panel.style.fontFamily = getTweetFontFamily($tweet)
   }
   if ($existing) {
     if ($panel) $existing.replaceWith($panel)
@@ -6487,6 +7409,11 @@ function addTweetActionButtons(root) {
     let $existing = /** @type {HTMLElement} */ ($tweet.querySelector('.cpftTweetExtraActions'))
     let quoteCount = permalink && config.quoteTweetPreview ? getTweetInfo(permalink.id)?.quote_count || 0 : 0
     let showAsk = Boolean(permalink && config.askAboutPosts)
+    if (isXweb) {
+      for (let $panel of $tweet.querySelectorAll('.cpftAskPanel[data-tweet-id]')) {
+        if ($panel.closest(Selectors.TWEET) === $tweet && $panel.getAttribute('data-tweet-id') !== permalink?.id) $panel.remove()
+      }
+    }
     if (!permalink || !$group || quoteCount <= 0 && !showAsk) {
       $existing?.remove()
       continue
@@ -6615,7 +7542,7 @@ function onTimelinePostKey(e) {
     return true
   }
   if (e.key == 'q' && config.quoteTweetPreview) {
-    let $quote = $tweet.querySelector('div[role="link"] [data-testid="User-Name"]')
+    let $quote = $tweet.querySelector(isXweb ? XWEB_QUOTE : 'div[role="link"] [data-testid="User-Name"]')
     let target = $quote && getQuotePreviewTarget($quote)
     if (!target) return false
     openQuoteReader(target, {resolveQuote: target.resolveQuote})
@@ -6655,7 +7582,7 @@ function onInlineReplyKey(e, $card) {
     toggleAskPanel(replyId, reply.path)
     focusInlineReply(replyId)
   } else if (key == 'o') {
-    History_push?.({pathname: reply.path, hash: '', query: {}, search: ''})
+    if (!navigateReplyLink(reply.path) && isXweb) location.assign(reply.path)
   } else if (key == 'Escape') {
     // Back to the timeline post these replies belong to
     let $tweet = /** @type {HTMLElement} */ ($card.closest('.cpftRepliesRoot')?.previousElementSibling)
@@ -6896,17 +7823,36 @@ const configureCss = (() => {
         .cpftAskStatus {
           color: var(--cpft-text-secondary, rgb(113, 118, 123));
         }
-        .cpftAskAnswer :is(p, ul) {
+        .cpftAskAnswer :is(p, ul, ol, blockquote, .cpftAskCode) {
           margin: 0 0 8px;
         }
-        .cpftAskAnswer ul {
+        .cpftAskAnswer :is(ul, ol) {
           padding-left: 20px;
         }
         .cpftAskAnswer li {
           margin: 2px 0;
         }
+        .cpftAskAnswer li > :is(ul, ol) {
+          margin: 2px 0;
+        }
         .cpftAskAnswer > :last-child {
           margin-bottom: 0;
+        }
+        .cpftAskAnswer .cpftAskHeading {
+          font-weight: 700;
+        }
+        .cpftAskAnswer hr {
+          border: 0;
+          border-top: 1px solid var(--cpft-border, rgba(128, 128, 128, 0.3));
+          margin: 10px 0;
+        }
+        .cpftAskAnswer blockquote {
+          border-left: 3px solid var(--cpft-border, rgba(128, 128, 128, 0.3));
+          color: var(--cpft-text-secondary, rgb(113, 118, 123));
+          padding-left: 10px;
+        }
+        .cpftAskAnswer blockquote .cpftAskAnswer {
+          margin: 0;
         }
         .cpftAskAnswer a {
           color: var(--cpft-theme, ${THEME_BLUE});
@@ -6922,10 +7868,186 @@ const configureCss = (() => {
           font-size: 0.9em;
           padding: 0 3px;
         }
+        .cpftAskCode {
+          border: 1px solid var(--cpft-border, rgba(128, 128, 128, 0.3));
+          border-radius: 8px;
+          overflow: hidden;
+        }
+        .cpftAskCodeLang {
+          border-bottom: 1px solid var(--cpft-border, rgba(128, 128, 128, 0.3));
+          color: var(--cpft-text-secondary, rgb(113, 118, 123));
+          font-size: 0.75rem;
+          padding: 4px 10px;
+        }
+        .cpftAskCodeBlock {
+          background-color: var(--cpft-hover-bg, rgba(128, 128, 128, 0.08));
+          font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+          font-size: 0.86rem;
+          line-height: 1.45;
+          margin: 0;
+          overflow-x: auto;
+          padding: 10px 12px;
+          tab-size: 2;
+        }
+        .cpftAskCodeBlock code {
+          background: none;
+          border-radius: 0;
+          font-size: inherit;
+          padding: 0;
+          white-space: pre;
+        }
+        .cpftMath {
+          font-family: "Cambria Math", "STIX Two Math", "Times New Roman", serif;
+          font-size: 1.04em;
+          line-height: 1.2;
+          white-space: nowrap;
+        }
+        .cpftMathDisplay {
+          display: block;
+          margin: 4px 0 10px;
+          overflow-x: auto;
+          padding: 6px 2px;
+          text-align: center;
+          white-space: nowrap;
+        }
+        .cpftMathVar {
+          font-style: italic;
+        }
+        .cpftMathChar,
+        .cpftMathSymbol,
+        .cpftMathCommand,
+        .cpftMathOperator {
+          font-style: normal;
+        }
+        .cpftMathSpace {
+          display: inline-block;
+        }
+        .cpftMathFrac {
+          display: inline-flex;
+          flex-direction: column;
+          margin: 0 2px;
+          text-align: center;
+          vertical-align: middle;
+        }
+        .cpftMathNum {
+          border-bottom: 1px solid currentColor;
+          padding: 0 4px 1px;
+        }
+        .cpftMathDen {
+          padding: 1px 4px 0;
+        }
+        .cpftMathBinom {
+          align-items: center;
+          display: inline-flex;
+          margin: 0 2px;
+          vertical-align: middle;
+        }
+        .cpftMathParen {
+          font-size: 1.7em;
+          font-weight: 300;
+          line-height: 0.8;
+        }
+        .cpftMathBinomStack {
+          align-items: center;
+          display: inline-flex;
+          flex-direction: column;
+          line-height: 1.1;
+        }
+        .cpftMathBinomTop,
+        .cpftMathBinomBottom {
+          padding: 0 2px;
+        }
+        .cpftMathScripts {
+          align-items: center;
+          display: inline-grid;
+          grid-template-columns: auto auto;
+        }
+        .cpftMathBase {
+          grid-column: 1;
+          grid-row: 1 / span 2;
+        }
+        .cpftMathSup {
+          align-self: end;
+          font-size: 0.72em;
+          grid-column: 2;
+          grid-row: 1;
+          line-height: 1;
+        }
+        .cpftMathSub {
+          align-self: start;
+          font-size: 0.72em;
+          grid-column: 2;
+          grid-row: 2;
+          line-height: 1;
+        }
+        .cpftMathScript > :is(sup, sub) {
+          font-size: 0.72em;
+          line-height: 1;
+        }
+        .cpftMathLimits {
+          align-items: center;
+          display: inline-flex;
+          flex-direction: column;
+          line-height: 1;
+          margin: 0 2px;
+          vertical-align: middle;
+        }
+        .cpftMathLimitTop,
+        .cpftMathLimitBottom {
+          font-size: 0.72em;
+          line-height: 1.1;
+        }
+        .cpftMathLimitOp {
+          font-size: 1.25em;
+          line-height: 1;
+        }
+        .cpftMathSqrt {
+          align-items: flex-start;
+          display: inline-flex;
+          position: relative;
+        }
+        .cpftMathSqrtIndex {
+          font-size: 0.62em;
+          line-height: 1;
+          position: relative;
+          top: 0.1em;
+        }
+        .cpftMathRadical {
+          line-height: 1;
+        }
+        .cpftMathRadicand {
+          border-top: 1px solid currentColor;
+          padding: 1px 2px 0;
+        }
+        .cpftMathOverline {
+          border-top: 1px solid currentColor;
+          padding-top: 1px;
+        }
+        .cpftMathUnderline {
+          border-bottom: 1px solid currentColor;
+          padding-bottom: 1px;
+        }
+        .cpftMathText,
+        .cpftMathRm {
+          font-style: normal;
+        }
+        .cpftMathBold {
+          font-style: normal;
+          font-weight: 700;
+        }
+        .cpftMathItalic {
+          font-style: italic;
+        }
+        .cpftMathSans {
+          font-family: inherit;
+        }
+        .cpftMathMono {
+          font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        }
       `)
     }
 
-    if (desktop && config.compactNavigation) {
+    if (!isXweb && desktop && config.compactNavigation) {
       cssRules.push(`
         @media (min-width: 1265px) {
           header[role="banner"] > div,
@@ -6940,7 +8062,7 @@ const configureCss = (() => {
         }
       `)
     }
-    if (desktop && config.quoteTweetPreview && !config.fullWidthContent) {
+    if (!isXweb && desktop && config.quoteTweetPreview && !config.fullWidthContent) {
       cssRules.push(`
         @media (min-width: 1265px) {
           body { --cpft-reader-sidebar-width: clamp(320px, calc(100vw - ${config.compactNavigation ? 884 : 935}px), 440px); }
@@ -7183,6 +8305,35 @@ const configureCss = (() => {
           padding: 8px 12px;
         }
       `)
+    }
+
+    if (isXweb) {
+      cssRules.push(`
+        body {
+          --cpft-background: var(--x-bg-primary);
+          --cpft-border: var(--x-border-normal);
+          --cpft-active-bg: var(--x-bg-tertiary);
+          --cpft-hover-bg: var(--x-bg-secondary);
+          --cpft-text-primary: var(--x-fg-primary);
+          --cpft-text-secondary: var(--x-fg-secondary);
+          --cpft-theme: var(--x-fg-brand);
+        }
+        .cpftTweetExtraActions :is(.cpftTweetAction, .cpftAskButton) {
+          flex: none;
+          padding: 0 8px;
+        }
+      `)
+      if (config.compactNavigation) cssRules.push(`
+        @media (min-width: 1265px) {
+          div[class*="[--x-sidebar-expanded:"]:has(nav > a[href="/home"]) {
+            width: calc(72px + 152px * var(--x-sidebar-expanded, 0));
+          }
+        }
+      `)
+      let css = cssRules.map(dedent).join('\n')
+      if ($style) $style.textContent = css
+      else $style = addStyle(css)
+      return
     }
 
     if (config.darkModeTheme != 'lightsOut') {
@@ -10861,6 +12012,186 @@ function updateThemeColor() {
 }
 //#endregion
 
+//#region X's redesigned client
+const XWEB_ENTRY = 'script[src^="https://abs.twimg.com/x-web/x-web/entry-client"]'
+let xwebObserver
+let xwebScheduled = false
+
+function updateXwebConfig() {
+  let {enabled, debug, debugLogTimelineStats, ...settings} = config
+  Object.assign(settings, {
+    defaultFollowingToRecent: config.sortFollowing == 'mostRecent',
+    defaultToFollowing: config.alwaysUseLatestTweets,
+    disableUsSportFeatures: config.disableNflFeatures,
+    enableCustomCss: Boolean(config.customCss),
+    hideChatDrawer: config.hideMessagesDrawer,
+    hideChatNav: mobile ? config.hideMessagesBottomNavItem : config.hideChatNav,
+    hideDiscoverSuggestions: config.hideMoreTweets,
+    hideGrok: config.hideGrokNav,
+    hideJobs: config.hideJobsNav,
+    cleanTweetLinks: false,
+    bypassMediaContextMenu: false,
+    disableVideoLooping: false,
+    hideListRetweets: config.listRetweets == 'hide',
+    hideProfileHeaderMetrics: config.hideTotalTweetsMetrics,
+    hideSuggestedContentTimeline: config.hideWhoToFollowEtc,
+    hideVerifiedTabs: config.hideVerifiedNotificationsTab,
+    hidePremiumReplies: config.hideTwitterBlueReplies,
+    hidePremiumUpsells: config.hideTwitterBlueUpsells,
+    premiumBlueChecks: config.twitterBlueChecks,
+    themeFollowButtons: config.followButtonStyle == 'themed',
+    revertXBranding: config.replaceLogo,
+    showPremiumReplyFollowersCount: config.showBlueReplyFollowersCount,
+    showPremiumReplyFollowersCountAmount: config.showBlueReplyFollowersCountAmount,
+  })
+  if ($settings) $settings.dataset.xwebSettings = JSON.stringify({enabled, debug, debugLogTimelineStats, settings})
+}
+
+function refreshXwebPosts() {
+  if (!config.enabled || xwebScheduled) return
+  xwebScheduled = true
+  requestAnimationFrame(() => {
+    xwebScheduled = false
+    if (!config.enabled) return
+    let previousPath = currentPagePath
+    currentPagePath = location.pathname
+    if (previousPath != currentPagePath) {
+      closeQuoteReader({restoreFocus: false})
+      hideImagePreview()
+      removeTimelineInlineReplies({clearCache: false})
+    }
+    for (let container of document.querySelectorAll('.cpftRepliesRoot')) {
+      if (!container.previousElementSibling?.matches(Selectors.TWEET)) container.remove()
+    }
+    restoreTimelineInlineReplies(document)
+    addTweetActionButtons(document)
+  })
+}
+
+function setupXweb() {
+  isXweb = true
+  installXwebRequestObserver()
+  Selectors.TWEET = XWEB_TWEET
+  Selectors.TIMELINE = 'main'
+  Selectors.SIDEBAR = 'main + aside, aside:has(form[role="search"], input[type="search"])'
+  $html = /** @type {HTMLHtmlElement} */ (document.documentElement)
+  lang = $html.dataset.appLanguage || $html.lang || 'en'
+  dir = $html.dir || 'ltr'
+  ltr = dir == 'ltr'
+  let media = matchMedia('(width < 512px)')
+  let updateLayout = () => {
+    mobile = media.matches
+    desktop = !mobile
+    updateXwebConfig()
+    if (config.enabled && config.version != (mobile ? 'mobile' : 'desktop')) {
+      config.version = mobile ? 'mobile' : 'desktop'
+      storeConfigChanges({version: config.version})
+    }
+    configureCss()
+    positionQuoteReader()
+  }
+  media.addEventListener('change', updateLayout)
+  updateLayout()
+  if ($settings?.dataset.xwebBase) {
+    document.addEventListener('cpftXwebBaseConfigChange', event => {
+      let {settings} = JSON.parse(/** @type {CustomEvent} */ (event).detail)
+      if (!settings) return
+      let changes = {}
+      if (Array.isArray(settings.mutedQuotes)) changes.mutedQuotes = settings.mutedQuotes
+      if (Array.isArray(settings.hideQuotesFrom)) changes.hideQuotesFrom = settings.hideQuotesFrom
+      if (typeof settings.hideListRetweets == 'boolean') changes.listRetweets = settings.hideListRetweets ? 'hide' : 'ignore'
+      if (Object.keys(changes).length) {
+        Object.assign(config, changes)
+        storeConfigChanges(changes)
+      }
+    })
+    let script = document.createElement('script')
+    script.src = $settings.dataset.xwebBase
+    script.onload = () => script.remove()
+    $html.append(script)
+  }
+  interceptTimelineTweetClicks()
+  interceptQuoteAndImagePreviews()
+  interceptAskClicks()
+  interceptKeyboardShortcuts()
+  addEventListener('popstate', refreshXwebPosts)
+}
+
+function startXweb() {
+  $body = document.body
+  if (!$body || !config.enabled) return
+  xwebObserver?.disconnect()
+  currentPagePath = location.pathname
+  configureCss()
+  xwebObserver = new MutationObserver(records => {
+    let changed = records.some(record => {
+      let target = record.target instanceof Element ? record.target : record.target.parentElement
+      if (target?.closest('[class*="cpft"], [id^="cpft"]')) return false
+      if (record.type !== 'childList') return true
+      return [...record.addedNodes, ...record.removedNodes].some(node =>
+        node instanceof Element ? !node.matches('[class*="cpft"], [id^="cpft"]') : node.nodeType == Node.TEXT_NODE)
+    })
+    if (changed) refreshXwebPosts()
+  })
+  xwebObserver.observe($body, {
+    subtree: true, childList: true, attributes: true, attributeFilter: ['data-href', 'data-navigation-stop', 'aria-label'],
+  })
+  refreshXwebPosts()
+}
+
+function xwebConfigChanged(changes) {
+  updateXwebConfig()
+  if ('enabled' in changes) {
+    if (config.enabled) startXweb()
+    else {
+      xwebObserver?.disconnect()
+      removeTimelineInlineReplies()
+      closeQuoteReader({restoreFocus: false})
+      hideImagePreview()
+      quoteConversationCache.clear()
+      removeAskPanels()
+      document.querySelectorAll('.cpftTweetExtraActions').forEach($el => $el.remove())
+      configureCss()
+    }
+    return
+  }
+  if (!config.enabled) return
+  if ('sortReplies' in changes || 'inlineReplies' in changes && !config.inlineReplies) {
+    removeTimelineInlineReplies({clearCache: 'sortReplies' in changes || !config.quoteTweetPreview})
+  }
+  if ('sortReplies' in changes || 'quoteTweetPreview' in changes && !config.quoteTweetPreview) {
+    closeQuoteReader()
+    quoteConversationCache.clear()
+  }
+  if (!config.hoverImagePreview) hideImagePreview()
+  if (!config.askAboutPosts) removeAskPanels()
+  if ('autoTranslateReplies' in changes || 'dontTranslateLanguages' in changes ||
+      'inlineReplyActions' in changes || 'keyboardShortcuts' in changes || 'askAboutPosts' in changes) {
+    for (let reply of inlineReplyTweets.values()) {
+      if (document.querySelector(`.cpftInlineReply[data-tweet-id="${reply.id}"]`)) updateInlineReplyCards(reply.id)
+    }
+  }
+  configureCss()
+  if (quoteReaderState) {
+    quoteReaderState.scrollTop = $quoteReader?.querySelector('.cpftQuoteReaderBody')?.scrollTop || 0
+    renderQuoteReader()
+  }
+  refreshXwebPosts()
+}
+
+async function startOnSupportedLayout() {
+  let layout = await getElement(`${XWEB_ENTRY}, #layers + div`, {name: 'X client', timeout: 30000})
+  if (!layout) return
+  if (layout.matches(XWEB_ENTRY)) {
+    setupXweb()
+    let $body = await getElement('body', {timeout: 10000})
+    if ($body) startXweb()
+  } else {
+    main()
+  }
+}
+//#endregion
+
 //#region Main
 async function main({processImmediately = false} = {}) {
   // Don't run on non-app URLs served from x.com
@@ -10983,6 +12314,7 @@ async function main({processImmediately = false} = {}) {
  */
 function configChanged(changes) {
   log('config changed', changes)
+  if (isXweb) return xwebConfigChanged(changes)
 
   if ('enabled' in changes) {
     log(`${changes.enabled ? 'en' : 'dis'}abling extension functionality`)
@@ -11112,7 +12444,8 @@ if ($settings) {
       log('disabling debug mode')
       debug = configChanges.debug
       log('enabled debug mode')
-      configureThemeCss()
+      if (isXweb) updateXwebConfig()
+      else configureThemeCss()
       return
     }
 
@@ -11124,7 +12457,7 @@ if ($settings) {
 
 debug = config.debug
 
-main()
+if (!/^\/(?:account\/access|i\/oauth2\/authorize|oauth\/authorize)(?:\/|$)/.test(location.pathname)) startOnSupportedLayout()
 //#endregion
 
 }()

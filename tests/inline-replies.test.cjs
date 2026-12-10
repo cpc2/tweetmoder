@@ -18,7 +18,7 @@ function setup(t) {
   const window = dom.window
   Object.assign(window, {
     config: {enabled: true, inlineReplies: true, sortReplies: 'relevant'},
-    lang: 'en', mobile: false,
+    lang: 'en', mobile: false, fontFamilyRule: null,
     URL_TWEET_BASE_RE: /^\/(\w+)\/status\/(\d+)/,
     getApiHeaders: () => ({'x-csrf-token': 'test-only'}),
     getTweetInfo: () => ({reply_count: 1}),
@@ -43,7 +43,12 @@ function setup(t) {
     fetchQuoteList, openQuoteList, loadMoreQuotePosts, backInQuoteReader, addTweetActionButtons,
     toggleAskPanel, getAskPost, renderAskAnswer, interceptAskClicks, askThreads, openAskPanels, askPanelsInReader,
     rememberQuoteSearchRequest, createQuoteListItem,
-    askAboutPost, createAskPanel, interceptKeyboardShortcuts, toggleInlineReplyLike, replyToInlineReply,
+    askAboutPost, createAskPanel, interceptKeyboardShortcuts, toggleInlineReplyLike, replyToInlineReply, getTweetFontFamily,
+    useRedesignedClient() {
+      isXweb = true
+      Selectors.TWEET = XWEB_TWEET
+      Selectors.TIMELINE = 'main'
+    },
     get readerState() { return quoteReaderState },
     get imagePreview() { return imagePreview },
   }`, dom.getInternalVMContext())
@@ -247,6 +252,20 @@ test('timeline text clicks expand and collapse without navigation; native contro
   assert.equal(document.querySelectorAll('.cpftRepliesRoot').length, 0)
   click(window, text)
   assert.equal(calls, 1, 'reopening uses cached replies')
+})
+
+test("replies use the tweet's font even when the tweet is only media", t => {
+  const {api, window, document} = setup(t)
+  const font = '"TwitterChirp", sans-serif'
+  const article = addTweet(document)
+  article.querySelector('[data-testid="tweetText"]').style.fontFamily = font
+  assert.equal(api.getTweetFontFamily(article), font)
+  // No text, so the name's font is used rather than the browser's default serif
+  article.querySelector('[data-testid="tweetText"]').remove()
+  article.insertAdjacentHTML('afterbegin', `<div data-testid="User-Name"><div dir="ltr" style='font-family: ${font}'>Author</div></div>`)
+  assert.equal(api.getTweetFontFamily(article), font)
+  article.querySelector('[data-testid="User-Name"]').remove()
+  assert.match(api.getTweetFontFamily(article), /sans-serif$/)
 })
 
 test('selected text and the tweet a page is about keep normal click behavior', t => {
@@ -791,6 +810,44 @@ test('answers only link to web pages and never render markup', t => {
   assert.deepEqual([...answer.querySelectorAll('a')].map(a => a.getAttribute('href')), ['https://example.com/a'])
 })
 
+test('answers render LaTeX, code blocks and the rest of markdown', t => {
+  const {api} = setup(t)
+  const answer = api.renderAskAnswer([
+    'Let \\(K\\) be the position. Then \\(\\binom{52-k}{3}/\\binom{52}{4}\\).',
+    '',
+    '\\[',
+    '\\sum_{k=1}^{4}\\frac{\\binom{52-k}{3}}{\\binom{52}{4}}\\frac{4-k}{52-k} = \\frac{1}{13}.',
+    '\\]',
+    '',
+    '```python',
+    'print("**not bold** and \\\\(x\\\\)")',
+    '```',
+    '',
+    '1. first',
+    '2. second',
+    '',
+    '~~gone~~ and `x`',
+  ].join('\n'))
+  assert.equal(answer.textContent.includes('\\frac'), false)
+  assert.ok(answer.querySelector('.cpftMath .cpftMathVar'))
+  assert.ok(answer.querySelector('.cpftMathBinom'))
+  assert.ok(answer.querySelector('.cpftMathDisplay .cpftMathLimits'))
+  assert.ok(answer.querySelector('.cpftMathDisplay .cpftMathFrac .cpftMathBinom'))
+  assert.equal(answer.querySelector('.cpftAskCodeBlock code').textContent, 'print("**not bold** and \\\\(x\\\\)")')
+  assert.equal(answer.querySelector('.cpftAskCodeBlock strong'), null)
+  assert.equal(answer.querySelector('.cpftAskCodeBlock .cpftMath'), null)
+  assert.equal(answer.querySelector('ol').children.length, 2)
+  assert.ok(answer.querySelector('del'))
+  assert.ok(answer.querySelector('code.cpftAskInlineCode'))
+})
+
+test('a lone dollar is treated as currency, not maths', t => {
+  const {api} = setup(t)
+  const answer = api.renderAskAnswer('It costs $5 and $10, but $x$ is maths.')
+  assert.equal(answer.querySelectorAll('.cpftMath').length, 1)
+  assert.equal(answer.querySelector('.cpftMath').textContent, 'x')
+})
+
 test('reply cards get an ask button whose answer stays inside the card', async t => {
   const {api, window, document} = setup(t)
   window.config.askAboutPosts = true
@@ -1083,8 +1140,8 @@ test('inline replies like with Twitter\'s mutation and transaction header, and u
   assert.equal(root.querySelector('.cpftLike').classList.contains('cpftLiked'), true)
 })
 
-test('replying opens Twitter\'s composer in a popup, keeping the timeline', t => {
-  const {api, window, document} = setup(t)
+test('replying opens Twitter\'s composer over the page, keeping the timeline', t => {
+  const {api, window, document, navigations} = setup(t)
   window.config.inlineReplyActions = true
   const opened = []
   window.open = (...args) => opened.push(args)
@@ -1094,6 +1151,12 @@ test('replying opens Twitter\'s composer in a popup, keeping the timeline', t =>
   root.addEventListener('click', api.onInlineRepliesClick)
   root.append(api.createInlineReply(reply))
   document.body.append(root)
+  click(window, root.querySelector('[data-action="reply"]'))
+  assert.equal(opened.length, 0)
+  assert.equal(navigations[0].pathname, '/compose/post')
+  assert.equal(navigations[0].state.inReplyToStatusId, '101')
+  // Without Twitter's router it falls back to a popup
+  window.History_push = undefined
   click(window, root.querySelector('[data-action="reply"]'))
   assert.equal(opened[0][0], '/intent/post?in_reply_to=101')
   assert.match(opened[0][2], /popup/)
@@ -1169,4 +1232,101 @@ test('opening a timeline post in the reader does not expand its replies in the t
   // Scrolling makes Twitter re-render timeline rows, which restores expanded posts
   api.restoreTimelineInlineReplies(document.querySelector('#timeline'))
   assert.equal(document.querySelector('#timeline .cpftRepliesRoot'), null)
+})
+
+
+function redesignedTweet(id, parent, overrides = {}) {
+  return {
+    __typename: 'Tweet', rest_id: id, created_at_ms: 1796880000000,
+    details: {full_text: `Post ${id}`, lang: 'en'},
+    counts: {reply_count: 1, favorite_count: 4, quote_count: 2},
+    core: {user_results: {result: {core: {name: 'Reader', screen_name: 'reader'}}}},
+    ...(parent ? {reply_to_results: {rest_id: parent}} : {}),
+    ...overrides,
+  }
+}
+
+test('the redesigned client expands a timeline post using X’s Relay query and keeps native controls working', async t => {
+  const {window, document, api} = setup(t)
+  api.useRedesignedClient()
+  document.body.innerHTML = `<main><div role="link" data-href="/reader/status/100">
+    <article><div id="post">Timeline text</div><div role="group">
+      <button data-engagement-action="reply">Reply</button>
+    </div></article></div></main>`
+  let requests = 0
+  window.fetch = async (input, options) => {
+    requests++
+    let url = new URL(input)
+    assert.equal(url.origin, 'https://api.x.com')
+    assert.equal(url.pathname.split('/').pop(), 'TweetDetail')
+    assert.equal(options.credentials, 'include')
+    const variables = JSON.parse(url.searchParams.get('variables'))
+    assert.equal(variables.focalTweetId, '100')
+    assert.equal(variables.withFocalTweet, true)
+    assert.equal(variables.cursor, null)
+    return response({data: {
+      tweet_result_by_rest_id: {result: redesignedTweet('100', null)},
+      threaded_conversation_with_injections_v2: {instructions: [
+        {__typename: 'TimelineAddEntries', entries: [
+          {content: {items: [{item: {content: {tweet_results: {result: redesignedTweet('200', '100')}}}}],
+          }},
+          {entry_id: 'cursor-bottom-1', content: {cursor_type: 'Bottom', value: 'next'}},
+        ]},
+      ]},
+    }})
+  }
+  api.interceptTimelineTweetClicks()
+  assert.equal(click(window, document.querySelector('button')).defaultPrevented, false)
+  assert.equal(requests, 0)
+  assert.equal(click(window, document.querySelector('#post')).defaultPrevented, true)
+  await flush()
+  assert.equal(requests, 1)
+  assert.equal(document.querySelector('.cpftInlineReplyText').textContent, 'Post 200')
+  assert.equal(api.inlineReplies.get('100').cursor, 'next')
+})
+
+test('the redesign uses the nested quote card’s own target and preserves its embedded links and media', t => {
+  const {window, document, api} = setup(t)
+  api.useRedesignedClient()
+  document.body.innerHTML = `<main><div role="link" data-href="/reader/status/100"><article>
+    <div data-slot="embedded-tweet-frame" data-href="/reader/status/200"><article>
+      <p id="quote">Quoted text</p>
+      <a id="link" href="https://example.com/">Link</a>
+      <div data-slot="embedded-tweet-frame" data-href="/reader/status/300"><article>
+        <p id="nested">Nested quote text</p>
+      </article></div>
+      <a id="video" href="/reader/status/200/video/1">Video</a>
+    </article></div>
+    <a data-engagement-action="media" href="/reader/status/100/photo/1">
+      <img id="photo" src="https://pbs.twimg.com/media/photo?format=jpg&amp;name=small">
+    </a>
+  </article></div></main>`
+  assert.equal(api.getQuotePreviewTarget(document.querySelector('#quote')).id, '200')
+  assert.equal(api.getQuotePreviewTarget(document.querySelector('#nested')).id, '300')
+  assert.equal(api.getQuotePreviewTarget(document.querySelector('#link')), null)
+  assert.equal(api.getQuotePreviewTarget(document.querySelector('#video')), null)
+  assert.equal(api.getHoverImage(document.querySelector('#photo')).image.id, 'photo')
+})
+
+test('quote lists use the redesigned client’s native search operation and pagination variables', async t => {
+  const {window, api} = setup(t)
+  api.useRedesignedClient()
+  window.fetch = async input => {
+    let url = new URL(input)
+    assert.equal(url.pathname.split('/').pop(), 'SearchByRawQuery')
+    let variables = JSON.parse(url.searchParams.get('variables'))
+    assert.match(variables.rawQuery, /quoted_tweet_id:100/)
+    assert.equal(variables.product, 'Latest')
+    assert.equal(variables.cursor, 'old')
+    assert.equal(variables.withMediaGridTweet, false)
+    let quote = redesignedTweet('200', null, {quoted_tweet_results: {result: redesignedTweet('100', null)}})
+    return response({data: {search_by_raw_query: {search_timeline: {timeline: {entries: [
+      {content: {itemContent: {tweet_results: {result: quote}}}},
+      {entry_id: 'cursor-bottom-0', content: {cursor_type: 'Bottom', value: 'new'}},
+    ]}}}}})
+  }
+  const result = await api.fetchQuoteList('100', 'old')
+  assert.equal(result.quotes.length, 1)
+  assert.equal(result.quotes[0].id, '200')
+  assert.equal(result.cursor, 'new')
 })

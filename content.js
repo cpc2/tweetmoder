@@ -44,6 +44,7 @@ chrome.storage.local.get((/** @type {Partial<import("./types").Config>} */ store
   $settings = document.createElement('script')
   $settings.type = 'text/json'
   $settings.id = 'cpftSettings'
+  $settings.dataset.xwebBase = chrome.runtime.getURL('vendor/control-panel-xweb.js')
   document.documentElement.appendChild($settings)
   $settings.innerText = JSON.stringify(withoutPrivateSettings(storedConfig))
 

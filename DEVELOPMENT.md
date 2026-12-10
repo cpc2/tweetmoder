@@ -1,5 +1,13 @@
 # Timeline reader development
 
+X ships two web clients. Tweetmoder detects the redesigned client from its
+entry script and loads `vendor/control-panel-xweb.js`, adapted from Control
+Panel for Twitter v4.99.8, for the inherited options. The inline replies,
+quote reader, Ask panel and image previews share their rendering code across
+both clients. The redesigned client uses X's Relay network and observes native
+requests so operation IDs and query settings can refresh as X updates.
+
+
 The working copy adds a setting next to **Default sorting of replies** to expand
 replies beneath a timeline tweet instead of navigating away. The feature is enabled by
 default. Each click on **Show more replies** reveals up to five more cached

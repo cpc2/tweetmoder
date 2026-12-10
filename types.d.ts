@@ -282,6 +282,7 @@ export type InlineReply = {
   quoteCount: number
   quotedId: string | null
   isTranslatable: boolean
+  nativeTranslation?: {translation?: string, entities?: any, localized_source_language?: string, source_language?: string}
   card: {title: string | null, description: string | null, domain: string | null} | null
   poll: {choices: {label: string, count: number}[], endsAt: Date | null, final: boolean, selected: number | null} | null
   quoted: InlineReply | null

@@ -65,6 +65,8 @@
 		A598E1DA297B46C300BF2F25 /* options.css in Resources */ = {isa = PBXBuildFile; fileRef = A598E1D8297B46C300BF2F25 /* options.css */; };
 		FB38F985298CF4DA00F9AA54 /* script.js in Resources */ = {isa = PBXBuildFile; fileRef = FB38F984298CF4DA00F9AA54 /* script.js */; };
 		FB38F986298CF4DA00F9AA54 /* script.js in Resources */ = {isa = PBXBuildFile; fileRef = FB38F984298CF4DA00F9AA54 /* script.js */; };
+		F9BD0028B00641ABB4AA4421 /* vendor in Resources */ = {isa = PBXBuildFile; fileRef = F9BD0028B00641ABB4AA4420 /* vendor */; };
+		F9BD0028B00641ABB4AA4422 /* vendor in Resources */ = {isa = PBXBuildFile; fileRef = F9BD0028B00641ABB4AA4420 /* vendor */; };
 		FB5703372983C50800E44D21 /* _locales in Resources */ = {isa = PBXBuildFile; fileRef = FB5703362983C50800E44D21 /* _locales */; };
 		FB5703382983C50800E44D21 /* _locales in Resources */ = {isa = PBXBuildFile; fileRef = FB5703362983C50800E44D21 /* _locales */; };
 		FBB23FE32DE93E27007886FC /* background.js in Resources */ = {isa = PBXBuildFile; fileRef = FBB23FE22DE93E27007886FC /* background.js */; };
@@ -156,6 +158,7 @@
 		A598E1D5297B467D00BF2F25 /* browser_action.html */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.html; name = browser_action.html; path = ../../../browser_action.html; sourceTree = "<group>"; };
 		A598E1D8297B46C300BF2F25 /* options.css */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.css; name = options.css; path = ../../../options.css; sourceTree = "<group>"; };
 		FB38F984298CF4DA00F9AA54 /* script.js */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.javascript; name = script.js; path = ../../../script.js; sourceTree = "<group>"; };
+		F9BD0028B00641ABB4AA4420 /* vendor */ = {isa = PBXFileReference; lastKnownFileType = folder; name = vendor; path = ../../../vendor; sourceTree = "<group>"; };
 		FB5703362983C50800E44D21 /* _locales */ = {isa = PBXFileReference; lastKnownFileType = folder; name = _locales; path = ../../../_locales; sourceTree = "<group>"; };
 		FBB23FE22DE93E27007886FC /* background.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; name = background.js; path = ../../../background.js; sourceTree = "<group>"; };
 		FBB23FE52DE96642007886FC /* options-icon.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; name = "options-icon.png"; path = "../../../options-icon.png"; sourceTree = "<group>"; };
@@ -254,6 +257,7 @@
 				A598E1AB297B441300BF2F25 /* options.js */,
 				FBB23FE52DE96642007886FC /* options-icon.png */,
 				FB38F984298CF4DA00F9AA54 /* script.js */,
+				F9BD0028B00641ABB4AA4420 /* vendor */,
 				A598E1BD297B444700BF2F25 /* toolbar-icon16.png */,
 				A598E1BA297B444700BF2F25 /* toolbar-icon19.png */,
 				A598E1BC297B444700BF2F25 /* toolbar-icon32.png */,
@@ -475,6 +479,7 @@
 				A598E1B0297B441300BF2F25 /* content.js in Resources */,
 				A598E1CF297B444700BF2F25 /* toolbar-icon32.png in Resources */,
 				FB38F985298CF4DA00F9AA54 /* script.js in Resources */,
+				F9BD0028B00641ABB4AA4421 /* vendor in Resources */,
 				A598E1C5297B444700BF2F25 /* icon128.png in Resources */,
 				A598E1C9297B444700BF2F25 /* icon512.png in Resources */,
 				A598E1D3297B444700BF2F25 /* toolbar-icon72.png in Resources */,
@@ -503,6 +508,7 @@
 				A598E1B1297B441300BF2F25 /* content.js in Resources */,
 				A598E1D0297B444700BF2F25 /* toolbar-icon32.png in Resources */,
 				FB38F986298CF4DA00F9AA54 /* script.js in Resources */,
+				F9BD0028B00641ABB4AA4422 /* vendor in Resources */,
 				A598E1C6297B444700BF2F25 /* icon128.png in Resources */,
 				A598E1CA297B444700BF2F25 /* icon512.png in Resources */,
 				A598E1D4297B444700BF2F25 /* toolbar-icon72.png in Resources */,

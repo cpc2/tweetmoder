@@ -39,7 +39,8 @@
         "https://mobile.x.com/*"
       ],
       "resources": [
-        "script.js"
+        "script.js",
+        "vendor/control-panel-xweb.js"
       ]
     }
   ],

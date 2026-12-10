@@ -159,7 +159,7 @@ test('the content script keeps AI settings away from the page and refuses change
     window: windowStub,
     document: {
       documentElement: {append() {}, appendChild: el => elements.push(el)},
-      createElement: () => ({}),
+      createElement: () => ({dataset: {}}),
     },
     chrome: {
       runtime: {getURL: path => path, sendMessage() {}},
